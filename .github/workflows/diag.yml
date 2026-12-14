@@ -1,0 +1,47 @@
+name: diag
+
+on:
+  push:
+    paths: ['.github/workflows/diag.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  diag:
+    name: build-log
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Build capturing log
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.4.1
+          target: esp32s3
+          path: '.'
+          command: 'bash -c "idf.py build > $GITHUB_WORKSPACE/build_out.log 2>&1; echo EXIT=$? >> $GITHUB_WORKSPACE/build_out.log; exit 0"'
+
+      - name: Commit log tail
+        if: always()
+        run: |
+          git config user.name "diag-bot"
+          git config user.email "diag-bot@users.noreply.github.com"
+          ls -l build_out.log || true
+          if [ -f build_out.log ]; then
+            wc -l build_out.log
+            tail -c 300000 build_out.log > build_tail.log
+            git add -f build_tail.log
+            git commit -m "diag: build log tail" || echo "no change"
+            git push origin HEAD:main || echo "push failed"
+          else
+            echo "no build_out.log" > build_tail.log
+            git add -f build_tail.log
+            git commit -m "diag: no log" || echo "no change"
+            git push origin HEAD:main || echo "push failed"
+          fi
