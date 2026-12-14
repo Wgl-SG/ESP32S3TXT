@@ -38,12 +38,34 @@ static long  s_size;
 static int   s_cols = 17, s_rows = 10;
 static long  s_off;
 static long  s_next;
-static bool  s_utf8;
 static bool  s_last_eof;
 static char  s_name[96];
 
 static long s_hist[HIST_MAX];
 static int  s_hist_n;
+
+/* 文本编码：探测一次，整本沿用。UTF-16 有 BOM 直接认，UTF-8/GBK 靠试探分。
+ * 之所以要单独区分 UTF-16：解码单元是 2 字节，换行符也是 2 字节，
+ * 行首回扫和偏移对齐都得按单元走，否则同样的“半个字”问题会换个形式再来一遍。 */
+enum { ENC_UTF8 = 0, ENC_GBK = 1, ENC_U16LE = 2, ENC_U16BE = 3 };
+static int s_enc = ENC_UTF8;
+
+static int nl_len(void) { return s_enc >= ENC_U16LE ? 2 : 1; }
+
+/* 判断 p[i] 是不是换行符的起始字节（UTF-16 是 0A 00 / 00 0A 两字节） */
+static bool nl_at(const unsigned char *p, long i, long n)
+{
+    if (s_enc == ENC_U16LE) return i + 1 < n && p[i] == 0x0A && p[i + 1] == 0x00;
+    if (s_enc == ENC_U16BE) return i + 1 < n && p[i] == 0x00 && p[i + 1] == 0x0A;
+    return p[i] == 0x0A;
+}
+
+/* UTF-16 的偏移必须落在一个 2 字节单元的边界上 */
+static long enc_align(long off)
+{
+    if (s_enc >= ENC_U16LE && (off & 1)) off &= ~1L;
+    return off;
+}
 
 /* ---------------- 带缓冲的顺序读 ---------------- */
 
@@ -97,7 +119,26 @@ static int decode_char(rdr_t *r, uint32_t *cp)
     int b1 = rb_get(r);
     if (b1 < 0) return -1;
 
-    if (s_utf8) {
+    if (s_enc >= ENC_U16LE) {
+        /* b1 已经是这个单元的第一个字节（LE 是低位，BE 是高位） */
+        int b2u = rb_get(r);
+        if (b2u < 0) { *cp = '?'; return 0; }
+        uint32_t u = (s_enc == ENC_U16LE) ? (((uint32_t)b2u << 8) | (uint32_t)b1)
+                                          : (((uint32_t)b1 << 8) | (uint32_t)b2u);
+        if (u >= 0xD800 && u <= 0xDBFF) {          /* 代理对：一个汉字占 4 字节 */
+            int c1 = rb_get(r), c2 = rb_get(r);
+            if (c1 < 0 || c2 < 0) { *cp = '?'; return 0; }
+            uint32_t u2 = (s_enc == ENC_U16LE) ? (((uint32_t)c2 << 8) | (uint32_t)c1)
+                                               : (((uint32_t)c1 << 8) | (uint32_t)c2);
+            if (u2 >= 0xDC00 && u2 <= 0xDFFF)
+                u = 0x10000u + ((u - 0xD800u) << 10) + (u2 - 0xDC00u);
+            else { *cp = '?'; return 0; }
+        }
+        *cp = u;
+        return 0;
+    }
+
+    if (s_enc == ENC_UTF8) {
         if (b1 < 0x80) { *cp = (uint32_t)b1; return 0; }
         int need = (b1 & 0xE0) == 0xC0 ? 1 : (b1 & 0xF0) == 0xE0 ? 2 : (b1 & 0xF8) == 0xF0 ? 3 : -1;
         if (need < 0) { *cp = '?'; return 0; }
@@ -122,11 +163,13 @@ static int decode_char(rdr_t *r, uint32_t *cp)
 
 /* ---------------- 工具 ---------------- */
 
-/* 严格校验一段字节是否是 UTF-8：GBK 文本里的“合法三字节”巧合骗不过去 */
-static bool looks_utf8(const unsigned char *b, size_t n)
+/* 统计一段字节里“不是合法 UTF-8”的字节数（越少越像 UTF-8）。
+ * 不再要求 0 错误：一本 5 MB 的书只要在开头 64 KB 里串进一个坏字节，
+ * 旧逻辑就会把整本按 GBK 解，结果满屏生僻字、句子全断。 */
+static int probe_utf8(const unsigned char *b, size_t n)
 {
     size_t i = 0;
-    int bad = 0, multi = 0;
+    int bad = 0;
 
     while (i < n) {
         unsigned char c = b[i];
@@ -152,10 +195,26 @@ static bool looks_utf8(const unsigned char *b, size_t n)
             i++;
             continue;
         }
-        multi++;
         i += (size_t)need + 1;
     }
-    return bad == 0;
+    return bad;
+}
+
+/* 统计按 GBK 解时不合法的双字节数（首字节 81~FE，尾字节 40~FE 且非 7F） */
+static int probe_gbk(const unsigned char *b, size_t n)
+{
+    size_t i = 0;
+    int bad = 0;
+
+    while (i < n) {
+        unsigned char c = b[i];
+        if (c < 0x80) { i++; continue; }
+        if (i + 1 >= n) break;
+        unsigned char t = b[i + 1];
+        if (c >= 0x81 && c <= 0xFE && t >= 0x40 && t <= 0xFE && t != 0x7F) i += 2;
+        else { bad++; i++; }
+    }
+    return bad;
 }
 
 /* 只跳过页首的空行/回车：段首的「　　」是排版缩进，必须保留，
@@ -191,7 +250,7 @@ static long align_to_line_start(long off)
         fseek(s_f, start, SEEK_SET);
         long n = (long)fread(win, 1, (size_t)want, s_f);
         for (long i = n - 1; i >= 0; i--) {
-            if (win[i] == '\n') return start + i + 1;
+            if (nl_at(win, i, n)) return enc_align(start + i + nl_len());
         }
         if (start == 0) break;
     }
@@ -201,7 +260,7 @@ static long align_to_line_start(long off)
         fseek(s_f, off, SEEK_SET);
         long n = (long)fread(win, 1, (size_t)w, s_f);
         for (long i = 0; i < n; i++) {
-            if (win[i] == '\n') return off + i + 1;
+            if (nl_at(win, i, n)) return enc_align(off + i + nl_len());
         }
         if (off + n >= s_size) break;
     }
@@ -235,8 +294,8 @@ static long back_page_start(long off)
         long n = (long)fread(win, 1, (size_t)(off - start), s_f);
         int cnt = 0;
         for (long i = n - 1; i >= 0; i--) {
-            if (win[i] == '\n') {
-                if (++cnt >= s_rows) { ret = start + i + 1; break; }
+            if (nl_at(win, i, n)) {
+                if (++cnt >= s_rows) { ret = enc_align(start + i + nl_len()); break; }
             }
         }
         if (ret > 0 || start == 0) break;
@@ -374,8 +433,32 @@ bool reader_open(const char *path, int cols, int rows)
     size_t hn = head ? fread(head, 1, HEAD_MAX, s_f) : 0;
     fseek(s_f, 0, SEEK_SET);
     long skip = 0;
-    if (hn >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF) skip = 3;
-    s_utf8 = head ? looks_utf8(head + skip, hn - (size_t)skip) : true;
+    s_enc = ENC_UTF8;
+    if (hn >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF) {
+        s_enc = ENC_UTF8; skip = 3;
+    } else if (hn >= 2 && head[0] == 0xFF && head[1] == 0xFE) {
+        s_enc = ENC_U16LE; skip = 2;
+    } else if (hn >= 2 && head[0] == 0xFE && head[1] == 0xFF) {
+        s_enc = ENC_U16BE; skip = 2;
+    } else {
+        /* 没 BOM 再试探：先看是不是 UTF-16（汉字在 UTF-16 里必有一个 00 字节） */
+        long z = 0;
+        for (size_t i = 0; i < hn && i < 4096; i++) if (head[i] == 0) z++;
+        if (hn >= 8 && z > (long)(hn < 4096 ? hn : 4096) / 8 &&
+            ((head[0] != 0 && head[1] == 0) || (head[0] == 0 && head[1] != 0))) {
+            s_enc = (head[0] != 0 && head[1] == 0) ? ENC_U16LE : ENC_U16BE;
+        } else {
+            const unsigned char *p = head + skip;
+            size_t pn = hn - (size_t)skip;
+            int ub = p ? probe_utf8(p, pn) : 0;
+            int gb = p ? probe_gbk(p, pn) : 0;
+            if (ub == 0) s_enc = ENC_UTF8;
+            /* 只坏几个字节就仍按 UTF-8：容忍脏字节，总比整本翻车强 */
+            else if (ub <= 8 && (size_t)ub * 500 < pn) s_enc = ENC_UTF8;
+            else if (gb == 0) s_enc = ENC_GBK;
+            else s_enc = (ub < gb) ? ENC_UTF8 : ENC_GBK;
+        }
+    }
     if (head) free(head);
 
     s_cols = cols > 2 ? cols : 17;
@@ -388,7 +471,7 @@ bool reader_open(const char *path, int cols, int rows)
     const char *bn = strrchr(path, '/');
     snprintf(s_name, sizeof(s_name), "%s", bn ? bn + 1 : path);
 
-    ESP_LOGI(TAG, "open %s size=%ld utf8=%d grid=%dx%d", s_name, s_size, s_utf8 ? 1 : 0, s_cols, s_rows);
+    ESP_LOGI(TAG, "open %s size=%ld enc=%d grid=%dx%d", s_name, s_size, s_enc, s_cols, s_rows);
     return true;
 }
 
@@ -605,6 +688,7 @@ bool reader_seek_offset(uint32_t off)
     long o = (long)off;
     /* 书签/进度是行首偏移，正常不会切字；万一 NVS 里是旧值，也要往前贴到行首 */
     if (o > 0) o = align_to_line_start(o);
+    o = enc_align(o);
     if (o < 0 || o >= s_size) o = 0;
     s_off = o;
     s_next = s_off;
