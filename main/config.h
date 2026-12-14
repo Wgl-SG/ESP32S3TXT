@@ -9,9 +9,9 @@
 #define FW_NAME        "LCTXT-Reader"
 #define FW_VERSION     "3.0"
 
-/* ================= 解锁密码（3 位数字） ================= */
-#define PWD_TEXT       "619"
-#define PWD_LEN        3
+/* ================= 解锁密码（6 位数字） ================= */
+#define PWD_TEXT       "201306"
+#define PWD_LEN        6
 
 /* ================= I2C ================= */
 #define BSP_I2C_NUM    I2C_NUM_0
@@ -57,6 +57,3 @@
 /* ================= 上限 ================= */
 #define LIB_MAX        16
 #define BM_MAX         32
-
-/* 构建标记：2026-12-14 CI 构建触发，仅注释，不影响固件 */
-#define BUILD_TAG      "2026-12-14"

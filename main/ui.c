@@ -22,6 +22,8 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
+#include "nvs.h"
+#include "nvs_flash.h"
 
 LV_FONT_DECLARE(lv_font_reader16);
 LV_FONT_DECLARE(lv_font_reader12);
@@ -60,11 +62,21 @@ static lv_obj_t *s_txt;
 static lv_obj_t *s_hdr_l;
 static lv_obj_t *s_hdr_r;
 static lv_obj_t *s_strip;
+static lv_obj_t *s_pg_prev;      /* 翻页模式的「上页 / 下页」，只在翻页模式存在 */
+static lv_obj_t *s_pg_next;
 static char      s_rbuf[4096];
 static int       s_px = FONT_BIG_PX;
 static bool      s_full;
 static lv_obj_t *s_modal;
 static int      s_stage;      /* 0=LOGO 1=密码 2=文件 3=阅读 */
+
+/* ---- 屏幕亮度：10~100，存 NVS，开机还原 ---- */
+#define BR_MIN      10            /* 下限 10%：调到 0 会黑屏看不到界面，等于把自己锁在外面 */
+#define NVS_NS_UI   "lctxt"
+static int       s_bright = 100;
+static lv_obj_t *s_br_lbl;
+static lv_obj_t *s_br_slider;
+static lv_obj_t *s_num_lbl;
 
 /* ---- 阅读方式：0 = 整页翻页，1 = 连续滚动 ---- */
 #define SC_MAX_LINES   320                 /* 常驻行数上限（320*20 = 6400 px，远小于 int16 上限） */
@@ -94,6 +106,8 @@ static void reader_show(void);
 static void hdr_refresh(void);
 static void open_modal_bookmark(void);
 static void open_modal_jump(void);
+static void open_modal_bright(void);
+static void bright_apply(int v);
 static void cb_font(lv_event_t *e);
 static void cb_full(lv_event_t *e);
 static void sc_load(uint32_t off);
@@ -105,6 +119,11 @@ static lv_obj_t *scr_new(void)
 {
     lv_obj_t *s = lv_scr_act();
     lv_obj_clean(s);
+    /* 清屏会把所有子对象一起删掉，这里同步让指针失效，避免换页后用到野指针 */
+    s_txt = NULL;      s_hdr_l = NULL;   s_hdr_r = NULL;   s_strip = NULL;
+    s_pg_prev = NULL;  s_pg_next = NULL; s_view = NULL;
+    s_modal = NULL;    s_mode_lbl = NULL; s_pwd_dots = NULL;
+    s_num_lbl = NULL;  s_br_lbl = NULL;  s_br_slider = NULL;
     lv_obj_set_style_bg_color(s, COL_BG, 0);
     lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(s, 0, 0);
@@ -197,6 +216,101 @@ static void cb_modal_close(lv_event_t *e)
     modal_close();
 }
 
+/* ---------------- 背光亮度（LEDC PWM，10%~100%，掉电记忆） ---------------- */
+
+static void bright_save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS_UI, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_i32(h, "bright", (int32_t)s_bright);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static void bright_load(void)
+{
+    s_bright = 100;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS_UI, NVS_READONLY, &h) == ESP_OK) {
+        int32_t v = 100;
+        if (nvs_get_i32(h, "bright", &v) == ESP_OK) s_bright = (int)v;
+        nvs_close(h);
+    }
+    if (s_bright < BR_MIN) s_bright = BR_MIN;      /* 存坏了也不会黑屏 */
+    if (s_bright > 100) s_bright = 100;
+}
+
+static void bright_apply(int v)
+{
+    if (v < BR_MIN) v = BR_MIN;
+    if (v > 100) v = 100;
+    s_bright = v;
+    bsp_backlight_set(s_bright);
+    if (s_br_lbl && lv_obj_is_valid(s_br_lbl)) {
+        char b[8];
+        snprintf(b, sizeof(b), "%d%%", s_bright);
+        lv_label_set_text(s_br_lbl, b);
+    }
+}
+
+static void br_slider_cb(lv_event_t *e)
+{
+    lv_obj_t *sl = lv_event_get_target(e);
+    bright_apply((int)lv_slider_get_value(sl));
+    /* 松手才落盘：拖动过程中不写 NVS，免得频繁擦写 */
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED) bright_save();
+}
+
+static void br_preset_cb(lv_event_t *e)
+{
+    int v = (int)(intptr_t)lv_event_get_user_data(e);
+    bright_apply(v);
+    bright_save();
+    if (s_br_slider && lv_obj_is_valid(s_br_slider)) {
+        lv_slider_set_value(s_br_slider, v, LV_ANIM_OFF);
+    }
+}
+
+static void open_modal_bright(void)
+{
+    static const int  preset[4] = {30, 60, 80, 100};
+    static const char *ptxt[4]  = {"30%", "60%", "80%", "100%"};
+
+    lv_obj_t *box = modal_begin(276, 140, "屏幕亮度");
+    mk_btn(box, 224, 2, 46, 20, "关闭", F_SMALL, cb_modal_close, NULL);
+
+    s_br_lbl = mk_label(box, 8, 24, "", F_BIG, COL_ACC);
+
+    s_br_slider = lv_slider_create(box);
+    lv_obj_t *sl = s_br_slider;
+    lv_obj_set_pos(sl, 10, 58);
+    lv_obj_set_size(sl, 256, 8);
+    lv_obj_set_style_radius(sl, 4, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(sl, COL_BTN2, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(sl, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(sl, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(sl, 4, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(sl, COL_ACC, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(sl, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(sl, LV_RADIUS_CIRCLE, LV_PART_KNOB);
+    lv_obj_set_style_bg_color(sl, COL_TXT, LV_PART_KNOB);
+    lv_obj_set_style_bg_opa(sl, LV_OPA_COVER, LV_PART_KNOB);
+    lv_obj_set_style_pad_all(sl, 4, LV_PART_KNOB);
+    lv_obj_set_style_border_width(sl, 0, LV_PART_KNOB);
+    lv_obj_set_ext_click_area(sl, 10);            /* 手指点偏一点也能抓住 */
+    lv_slider_set_range(sl, BR_MIN, 100);
+    lv_slider_set_value(sl, s_bright, LV_ANIM_OFF);
+    lv_obj_add_event_cb(sl, br_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_add_event_cb(sl, br_slider_cb, LV_EVENT_RELEASED, NULL);
+
+    for (int i = 0; i < 4; i++) {
+        lv_obj_t *b = mk_btn(box, 8 + i * 66, 92, 58, 30, ptxt[i], F_BIG, br_preset_cb,
+                             (void *)(intptr_t)preset[i]);
+        if (preset[i] == s_bright) btn_style(b, COL_BTN2);
+    }
+    bright_apply(s_bright);        /* 同步标签 */
+}
+
 /* ---------------- 1. LOGO 启动页 ---------------- */
 
 static void maybe_next_stage(void)
@@ -287,7 +401,7 @@ static void ui_splash(void)
 
     /* LOGO 页先刷到屏上，再点背光：避免上电白屏/花屏闪一下 */
     lv_refr_now(NULL);
-    bsp_backlight_set(100);
+    bsp_backlight_set(s_bright);          /* 用上次存的亮度，没有就是 100% */
     xTaskCreatePinnedToCore(load_task, "load", 8192, NULL, 4, NULL, 1);
 }
 
@@ -800,7 +914,6 @@ static void cb_view_scroll(lv_event_t *e)
 
 static char      s_num[8];
 static int       s_num_n;
-static lv_obj_t *s_num_lbl;
 
 static void num_refresh(void)
 {
@@ -998,6 +1111,24 @@ static void cb_mode(lv_event_t *e)
     reader_build();
 }
 
+static void cb_bright(lv_event_t *e)
+{
+    (void)e;
+    open_modal_bright();
+}
+
+static void cb_pg_prev(lv_event_t *e)
+{
+    (void)e;
+    go_prev();
+}
+
+static void cb_pg_next(lv_event_t *e)
+{
+    (void)e;
+    go_next();
+}
+
 static void reader_build(void)
 {
     /* 重建前先把滚动位置同步回阅读引擎，保证换字号/全屏/换模式不丢进度 */
@@ -1017,14 +1148,20 @@ static void reader_build(void)
     int tw = cols * s_px;
     int th = rows * lh;
 
-    /* 顶部状态：书名 + 百分比 */
+    /* 顶部状态：书名 + 百分比；翻页模式中间再放「上页 / 下页」 */
     s_hdr_l = mk_label(s, 2, 3, "", F_SMALL, COL_DIM);
-    lv_obj_set_width(s_hdr_l, 268);
+    lv_obj_set_width(s_hdr_l, s_mode == 0 ? 148 : 268);
     lv_label_set_long_mode(s_hdr_l, LV_LABEL_LONG_DOT);
     s_hdr_r = mk_label(s, 0, 3, "", F_SMALL, COL_DIM);
     lv_obj_align(s_hdr_r, LV_ALIGN_TOP_RIGHT, -2, 3);
 
-    /* 左侧功能栏：书签 / 跳转 / 字号 / 全屏 / 翻页方式 */
+    s_pg_prev = s_pg_next = NULL;
+    if (s_mode == 0) {                    /* 整页翻页才有明确的上一页/下一页 */
+        s_pg_prev = mk_btn(s, 154, 2, 38, 20, "上页", F_SMALL, cb_pg_prev, NULL);
+        s_pg_next = mk_btn(s, 196, 2, 38, 20, "下页", F_SMALL, cb_pg_next, NULL);
+    }
+
+    /* 左侧功能栏：书签 / 跳转 / 字号 / 全屏 / 亮度 / 返回 / 翻页方式（7 个，28 px 高，间距 2） */
     s_strip = lv_obj_create(s);
     lv_obj_set_pos(s_strip, 0, 24);
     lv_obj_set_size(s_strip, RD_STRIP_W, 216);
@@ -1032,13 +1169,14 @@ static void reader_build(void)
     lv_obj_set_style_border_width(s_strip, 0, 0);
     lv_obj_set_style_pad_all(s_strip, 0, 0);
     lv_obj_clear_flag(s_strip, LV_OBJ_FLAG_SCROLLABLE);
-    mk_btn(s_strip, 2, 4,   40, 33, "书签", F_BIG, cb_bm, NULL);
-    mk_btn(s_strip, 2, 39,  40, 33, "跳转", F_BIG, cb_jump, NULL);
-    mk_btn(s_strip, 2, 74,  40, 33, "字号", F_BIG, cb_font, NULL);
-    mk_btn(s_strip, 2, 109, 40, 33, "全屏", F_BIG, cb_full, NULL);
-    mk_btn(s_strip, 2, 144, 40, 33, "返回", F_SMALL, cb_back, NULL);
+    mk_btn(s_strip, 2, 2,   40, 28, "书签", F_BIG, cb_bm, NULL);
+    mk_btn(s_strip, 2, 32,  40, 28, "跳转", F_BIG, cb_jump, NULL);
+    mk_btn(s_strip, 2, 62,  40, 28, "字号", F_BIG, cb_font, NULL);
+    mk_btn(s_strip, 2, 92,  40, 28, "全屏", F_BIG, cb_full, NULL);
+    mk_btn(s_strip, 2, 122, 40, 28, "亮度", F_BIG, cb_bright, NULL);
+    mk_btn(s_strip, 2, 152, 40, 28, "返回", F_BIG, cb_back, NULL);
 
-    lv_obj_t *mb = mk_btn(s_strip, 2, 179, 40, 33, "", F_BIG, cb_mode, NULL);
+    lv_obj_t *mb = mk_btn(s_strip, 2, 182, 40, 28, "", F_BIG, cb_mode, NULL);
     s_mode_lbl = lv_label_create(mb);
     lv_label_set_text(s_mode_lbl, s_mode ? "滚动" : "翻页");
     lv_obj_set_style_text_font(s_mode_lbl, F_BIG, 0);
@@ -1099,6 +1237,8 @@ static void reader_build(void)
         lv_obj_add_flag(s_hdr_l, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_hdr_r, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_strip, LV_OBJ_FLAG_HIDDEN);
+        if (s_pg_prev) lv_obj_add_flag(s_pg_prev, LV_OBJ_FLAG_HIDDEN);
+        if (s_pg_next) lv_obj_add_flag(s_pg_next, LV_OBJ_FLAG_HIDDEN);
 
         lv_obj_t *tip = mk_label(s, 0, 224, "长按正文退出全屏", F_SMALL, lv_color_hex(0x888888));
         lv_obj_align(tip, LV_ALIGN_TOP_MID, 0, 224);
@@ -1120,5 +1260,6 @@ void ui_start(void)
     s_mode = 0;
     s_view = NULL;
     s_sc_lines = 0;
+    bright_load();            /* 先读出上次的亮度，LOGO 页点亮背光时直接用 */
     ui_splash();
 }
