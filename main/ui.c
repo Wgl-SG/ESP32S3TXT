@@ -940,7 +940,7 @@ static bool num_accept(char ch)
     const char *dot = strchr(s_num, '.');
     if (dot) return (strlen(dot + 1) < 1);
     if (s_num_n >= 3) return false;
-    char t[8];
+    char t[16];
     snprintf(t, sizeof(t), "%s%c", s_num, ch);
     return atoi(t) <= 100;
 }
