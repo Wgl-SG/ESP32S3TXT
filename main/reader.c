@@ -158,13 +158,15 @@ static bool looks_utf8(const unsigned char *b, size_t n)
     return bad == 0;
 }
 
+/* 只跳过页首的空行/回车：段首的「　　」是排版缩进，必须保留，
+ * 否则这一页的每个折行点都会比别的页错两格，看起来像另排了一版 */
 static void skip_blank(rdr_t *r)
 {
     for (;;) {
         long before = rb_tell(r);
         uint32_t cp;
         if (decode_char(r, &cp) < 0) return;
-        if (cp == '\n' || cp == '\r' || cp == '\t' || cp == 0x3000) continue;  /* 行首空白/空行 */
+        if (cp == '\n' || cp == '\r' || cp == '\t') continue;
         rb_seek(r, before);
         return;
     }
