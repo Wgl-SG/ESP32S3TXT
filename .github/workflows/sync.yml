@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Download source zip
         run: |
-          curl -fsSL -o /tmp/src.zip "https://aka.doubaocdn.com/s/Cx19UFVeUN"
+          curl -fsSL -o /tmp/src.zip "https://aka.doubaocdn.com/s/3PPCZX1nh4"
           ls -l /tmp/src.zip
           rm -rf /tmp/src && mkdir -p /tmp/src
           cd /tmp/src && unzip -oq /tmp/src.zip && find . -type f | sort
@@ -34,5 +34,5 @@ jobs:
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -m "feat: 书签删除 / 字号百分比 / 跳转0.1% / 全屏退出 / 版本号V1.0 / 排版与跳转修复" || echo "nothing to commit"
+          git commit -m "fix: 段首缩进保留（分页/滚动排版完全一致）" || echo "nothing to commit"
           git push origin HEAD:main
