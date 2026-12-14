@@ -2,9 +2,9 @@
  * ui.c —— 全部界面（LVGL 8.3）
  *
  * 画面流转：
- *   LOGO(2s，后台挂载 storage 并扫描 txt) → 密码(619) → 文件列表 → 阅读
- * 阅读界面：左侧功能栏「书签 / 跳转 / 字号 / 全屏」，右侧正文，
- *          上下滑动翻页，点左半屏上一页、右半屏下一页。
+ *   LOGO(2s，后台挂载 storage 并扫描 txt) → 密码(201306) → 文件列表 → 阅读
+ * 阅读界面：左侧功能栏「书签 / 跳转 / 字号 / 全屏 / 亮度 / 返回 / 翻页方式」，右侧正文，
+ *          上下滑动翻页，点左半屏上一页、右半屏下一页；全屏时右上角有「退出全屏」。
  */
 #include "ui.h"
 #include "config.h"
@@ -392,7 +392,7 @@ static void ui_splash(void)
     lv_obj_t *l = mk_label(s, 0, 196, "正在加载…", F_BIG, COL_DIM);
     lv_obj_align(l, LV_ALIGN_TOP_MID, 0, 196);
 
-    lv_obj_t *v = mk_label(s, 0, 220, FW_NAME " " FW_VERSION, F_SMALL, lv_color_hex(0x555555));
+    lv_obj_t *v = mk_label(s, 0, 220, FW_NAME " V" FW_VERSION, F_SMALL, lv_color_hex(0x555555));
     lv_obj_align(v, LV_ALIGN_TOP_MID, 0, 220);
 
     s_time_ready = false;
@@ -601,7 +601,8 @@ static void hdr_refresh(void)
     if (s_hdr_l) lv_label_set_text(s_hdr_l, reader_name());
     if (s_hdr_r) {
         char b[24];
-        snprintf(b, sizeof(b), "%d%%", reader_percent());
+        int pm = reader_permille();
+        snprintf(b, sizeof(b), "%d.%d%%", pm / 10, pm % 10);
         lv_label_set_text(s_hdr_r, b);
     }
 }
@@ -910,7 +911,7 @@ static void cb_view_scroll(lv_event_t *e)
     if (!s_sc_timer) s_sc_timer = lv_timer_create(sc_task_cb, 20, NULL);
 }
 
-/* --- 弹窗：数字键盘（百分比跳转） --- */
+/* --- 弹窗：数字键盘（百分比跳转，支持一位小数，最小 0.1%） --- */
 
 static char      s_num[8];
 static int       s_num_n;
@@ -927,6 +928,31 @@ static void num_refresh(void)
     }
 }
 
+/* 输入规则：整数最多 3 位且不超过 100；只允许一个小数点；小数点后最多 1 位 */
+static bool num_accept(char ch)
+{
+    if (s_num_n >= 6) return false;
+    if (ch == '.') {
+        if (s_num_n == 0) return false;
+        if (strchr(s_num, '.') != NULL) return false;
+        return true;
+    }
+    const char *dot = strchr(s_num, '.');
+    if (dot) return (strlen(dot + 1) < 1);
+    if (s_num_n >= 3) return false;
+    char t[8];
+    snprintf(t, sizeof(t), "%s%c", s_num, ch);
+    return atoi(t) <= 100;
+}
+
+static void num_push(char ch)
+{
+    if (!num_accept(ch)) return;
+    s_num[s_num_n++] = ch;
+    s_num[s_num_n] = '\0';
+    num_refresh();
+}
+
 static void num_key_cb(lv_event_t *e)
 {
     int d = (int)(intptr_t)lv_event_get_user_data(e);
@@ -936,52 +962,52 @@ static void num_key_cb(lv_event_t *e)
         return;
     }
     if (d == 11) return;               /* 确定，单独处理 */
-    if (s_num_n < 3) {
-        s_num[s_num_n++] = (char)('0' + d);
-        s_num[s_num_n] = '\0';
-        num_refresh();
-    }
+    if (d == 12) { num_push('.'); return; }
+    num_push((char)('0' + d));
 }
 
 static void num_ok_cb(lv_event_t *e)
 {
     (void)e;
-    int v = (s_num_n > 0) ? atoi(s_num) : 1;
-    if (v < 1) v = 1;
-    if (v > 100) v = 100;
+    double v = (s_num_n > 0) ? atof(s_num) : 1.0;
+    if (v < 0.1) v = 0.1;
+    if (v > 100.0) v = 100.0;
+    int pm = (int)(v * 10.0 + 0.5);    /* 千分比，0.1% 精度 */
+    if (pm < 1) pm = 1;
+    if (pm > 1000) pm = 1000;
     modal_close();
-    reader_seek_percent(v);
+    reader_seek_permille(pm);
     reader_show();
 }
 
 static void open_modal_jump(void)
 {
-    static const char *keys[12] = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "删除", "0", "确定" };
+    /* 3 列 × 4 行：1-9 / 「.」「0」「删除」，底部整条「确定」 */
+    static const char *keys[12] = { "1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "0", "删除" };
 
-    lv_obj_t *box = modal_begin(292, 226, "跳转到百分比（1-100）");
+    lv_obj_t *box = modal_begin(292, 232, "跳转到百分比（0.1-100.0）");
 
-    lv_obj_t *cancel = mk_btn(box, 240, 2, 46, 20, "取消", F_SMALL, cb_modal_close, NULL);
-    (void)cancel;
+    mk_btn(box, 240, 2, 46, 20, "取消", F_SMALL, cb_modal_close, NULL);
 
     s_num_n = 0;
     s_num[0] = '\0';
 
-    s_num_lbl = mk_label(box, 0, 26, "--", F_BIG, COL_ACC);
+    s_num_lbl = mk_label(box, 0, 24, "--", F_BIG, COL_ACC);
     lv_obj_set_width(s_num_lbl, 292);
     lv_obj_set_style_text_align(s_num_lbl, LV_TEXT_ALIGN_CENTER, 0);
 
     for (int i = 0; i < 12; i++) {
         int r = i / 3, c = i % 3;
         int x = 8 + c * 94;
-        int y = 56 + r * 42;
-        /* 0-8 → 数字 1-9；9 → 删除(10)；10 → 数字 0；11 → 确定(11) */
-        int code = (i == 9) ? 10 : (i == 10) ? 0 : (i == 11) ? 11 : i + 1;
-        lv_obj_t *b = mk_btn(box, x, y, 88, 36, keys[i],
-                             (i >= 9 ? F_SMALL : F_BIG),
-                             (i == 11) ? num_ok_cb : num_key_cb,
-                             (void *)(intptr_t)code);
-        if (i == 11) btn_style(b, COL_ACC);
+        int y = 48 + r * 38;
+        /* 0-8 → 1-9；9 → 小数点(12)；10 → 0；11 → 删除(10) */
+        int code = (i == 9) ? 12 : (i == 10) ? 0 : (i == 11) ? 10 : i + 1;
+        mk_btn(box, x, y, 88, 32, keys[i], F_BIG, num_key_cb, (void *)(intptr_t)code);
     }
+
+    lv_obj_t *ok = mk_btn(box, 8, 202, 276, 26, "确定", F_BIG, num_ok_cb, NULL);
+    btn_style(ok, COL_ACC);
+
     num_refresh();
 }
 
@@ -990,7 +1016,7 @@ static void open_modal_jump(void)
 static void bm_add_cb(lv_event_t *e)
 {
     (void)e;
-    bool added = bookmark_add(reader_name(), reader_offset(), (uint16_t)reader_percent());
+    bool added = bookmark_add(reader_name(), reader_offset(), (uint16_t)reader_permille());
     ESP_LOGI(TAG, "bookmark add %d", added ? 1 : 0);
     open_modal_bookmark();     /* 刷新列表 */
 }
@@ -1005,6 +1031,13 @@ static void bm_item_cb(lv_event_t *e)
     if (strcmp(nm, reader_name()) != 0) return;      /* 别的书的书签，只展示 */
     modal_close();
     if (reader_seek_offset(off)) reader_show();
+}
+
+static void bm_del_cb(lv_event_t *e)
+{
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    bookmark_del(i);
+    open_modal_bookmark();     /* 删完刷新列表 */
 }
 
 static void open_modal_bookmark(void)
@@ -1040,21 +1073,90 @@ static void open_modal_bookmark(void)
         if (!bookmark_get(i, nm, sizeof(nm), &off, &pct)) continue;
         bool same = (strcmp(nm, reader_name()) == 0);
 
-        lv_obj_t *b = lv_btn_create(list);
-        lv_obj_set_size(b, 284, 30);
+        /* 一行 = 书签本体（点击跳转） + 右侧「删」按钮，删按钮在父容器里另放一个按钮 */
+        lv_obj_t *row = lv_obj_create(list);
+        lv_obj_set_size(row, 284, 30);
+        lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(row, 0, 0);
+        lv_obj_set_style_pad_all(row, 0, 0);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *b = lv_btn_create(row);
+        lv_obj_set_pos(b, 0, 0);
+        lv_obj_set_size(b, 240, 30);
         btn_style(b, same ? COL_BTN2 : COL_PANEL);
         if (same) lv_obj_add_event_cb(b, bm_item_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
 
         char txt[96];
-        snprintf(txt, sizeof(txt), "%u%%  %s", (unsigned)pct, nm);
+        snprintf(txt, sizeof(txt), "%u.%u%%  %s", (unsigned)(pct / 10), (unsigned)(pct % 10), nm);
         lv_obj_t *l = lv_label_create(b);
         lv_label_set_text(l, txt);
         lv_obj_set_style_text_font(l, F_SMALL, 0);
         lv_obj_set_style_text_color(l, same ? COL_TXT : COL_DIM, 0);
         lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(l, 272);
+        lv_obj_set_width(l, 228);
         lv_obj_align(l, LV_ALIGN_LEFT_MID, 6, 0);
+
+        lv_obj_t *d = mk_btn(row, 244, 1, 40, 28, "删", F_BIG, bm_del_cb, (void *)(intptr_t)i);
+        btn_style(d, lv_color_hex(0x5a2a2a));
     }
+}
+
+/* --- 弹窗：字号（按百分比的字库档位选择，掉电记忆） --- */
+
+static void font_save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS_UI, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_i32(h, "font", (int32_t)s_px);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static void font_load(void)
+{
+    s_px = FONT_BIG_PX;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS_UI, NVS_READONLY, &h) == ESP_OK) {
+        int32_t v = FONT_BIG_PX;
+        if (nvs_get_i32(h, "font", &v) == ESP_OK &&
+            (v == FONT_BIG_PX || v == FONT_SMALL_PX)) {
+            s_px = (int)v;
+        }
+        nvs_close(h);
+    }
+}
+
+static void font_set(int px)
+{
+    if (px != FONT_BIG_PX && px != FONT_SMALL_PX) px = FONT_BIG_PX;
+    modal_close();
+    if (px == s_px) return;
+    s_px = px;
+    font_save();
+    int cols, rows, lh;
+    grid_of(s_px, &cols, &rows, &lh);
+    reader_set_grid(cols, rows);
+    reader_build();
+}
+
+static void font_opt_cb(lv_event_t *e)
+{
+    font_set((int)(intptr_t)lv_event_get_user_data(e));
+}
+
+static void open_modal_font(void)
+{
+    lv_obj_t *box = modal_begin(248, 146, "字号");
+
+    mk_btn(box, 196, 2, 46, 20, "关闭", F_SMALL, cb_modal_close, NULL);
+
+    lv_obj_t *b1 = mk_btn(box, 10, 30, 228, 46, "100%  16 像素", F_BIG, font_opt_cb,
+                          (void *)(intptr_t)FONT_BIG_PX);
+    lv_obj_t *b2 = mk_btn(box, 10, 82, 228, 46, "75%  12 像素", F_BIG, font_opt_cb,
+                          (void *)(intptr_t)FONT_SMALL_PX);
+    if (s_px == FONT_BIG_PX) btn_style(b1, COL_ACC);
+    else btn_style(b2, COL_ACC);
 }
 
 /* --- 功能栏按钮 --- */
@@ -1062,11 +1164,7 @@ static void open_modal_bookmark(void)
 static void cb_font(lv_event_t *e)
 {
     (void)e;
-    s_px = (s_px == FONT_BIG_PX) ? FONT_SMALL_PX : FONT_BIG_PX;
-    int cols, rows, lh;
-    grid_of(s_px, &cols, &rows, &lh);
-    reader_set_grid(cols, rows);
-    reader_build();
+    open_modal_font();
 }
 
 static void cb_full(lv_event_t *e)
@@ -1186,9 +1284,9 @@ static void reader_build(void)
     if (s_mode == 1) {
         /* 滚动模式：容器负责滚动，文本在容器里连续排布 */
         int vx = s_full ? 0 : RD_STRIP_W;
-        int vy = s_full ? 0 : 24;
+        int vy = s_full ? 22 : 24;                     /* 全屏也留 22 px 给右上角「退出」 */
         int vw = s_full ? BSP_LCD_H_RES : RD_TEXT_W;
-        int vh = s_full ? BSP_LCD_V_RES : RD_TEXT_H;
+        int vh = s_full ? (BSP_LCD_V_RES - 22) : RD_TEXT_H;
 
         s_view = lv_obj_create(s);
         lv_obj_set_pos(s_view, vx, vy);
@@ -1224,7 +1322,7 @@ static void reader_build(void)
         lv_label_set_long_mode(s_txt, LV_LABEL_LONG_WRAP);
         lv_obj_set_size(s_txt, tw, th);
         if (s_full)
-            lv_obj_set_pos(s_txt, (BSP_LCD_H_RES - tw) / 2, (BSP_LCD_V_RES - th) / 2);
+            lv_obj_set_pos(s_txt, (BSP_LCD_H_RES - tw) / 2, 22);   /* 顶部 22 px 留给「退出」 */
         else
             lv_obj_set_pos(s_txt, RD_STRIP_W + (RD_TEXT_W - tw) / 2, 24 + (RD_TEXT_H - th) / 2);
         lv_obj_add_flag(s_txt, LV_OBJ_FLAG_CLICKABLE);
@@ -1240,9 +1338,15 @@ static void reader_build(void)
         if (s_pg_prev) lv_obj_add_flag(s_pg_prev, LV_OBJ_FLAG_HIDDEN);
         if (s_pg_next) lv_obj_add_flag(s_pg_next, LV_OBJ_FLAG_HIDDEN);
 
-        lv_obj_t *tip = mk_label(s, 0, 224, "长按正文退出全屏", F_SMALL, lv_color_hex(0x888888));
-        lv_obj_align(tip, LV_ALIGN_TOP_MID, 0, 224);
-        lv_timer_create(full_tip_clear, 2000, tip);
+        /* 全屏时右上角常驻一个「退出」：长按虽也能退，但很多人摸不到这个手势 */
+        lv_obj_t *ex = mk_btn(s, BSP_LCD_H_RES - 70, 1, 66, 20, "退出", F_SMALL, cb_full, NULL);
+        btn_style(ex, lv_color_hex(0x3a3a4a));
+
+        lv_obj_t *tip = mk_label(s, 0, 3, "点右上角退出 / 长按正文退出", F_SMALL, lv_color_hex(0x777777));
+        lv_obj_set_width(tip, 240);
+        lv_obj_set_style_text_align(tip, LV_TEXT_ALIGN_LEFT, 0);
+        lv_obj_set_pos(tip, 4, 4);
+        lv_timer_create(full_tip_clear, 2500, tip);
     }
 
     reader_show();
@@ -1253,7 +1357,7 @@ static void reader_build(void)
 void ui_start(void)
 {
     s_fcnt = 0;
-    s_px = FONT_BIG_PX;
+    font_load();              /* 用上次选的字号档位 */
     s_full = false;
     s_modal = NULL;
     s_stage = 0;

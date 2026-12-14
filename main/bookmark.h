@@ -20,6 +20,9 @@ bool bookmark_add(const char *name, uint32_t off, uint16_t pct);
 bool progress_save(const char *name, uint32_t off);
 bool progress_load(const char *name, uint32_t *off);
 
+/* 删除第 i 条书签（列表里的“删”按钮） */
+bool bookmark_del(int i);
+
 /* 删除当前文件当前偏移处的书签（若存在） */
 bool bookmark_remove_at(const char *name, uint32_t off);
 

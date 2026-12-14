@@ -7,7 +7,7 @@
 
 /* ================= 固件信息 ================= */
 #define FW_NAME        "LCTXT-Reader"
-#define FW_VERSION     "3.0"
+#define FW_VERSION     "1.0"
 
 /* ================= 解锁密码（6 位数字） ================= */
 #define PWD_TEXT       "201306"

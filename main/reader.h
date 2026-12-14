@@ -21,7 +21,9 @@ bool reader_prev(void);          /* 上一页 */
 bool reader_can_prev(void);
 
 int  reader_percent(void);                    /* 0~100 */
-bool reader_seek_percent(int pct);            /* 百分比跳转 */
+int  reader_permille(void);                   /* 0~1000，即 0.0%~100.0% */
+bool reader_seek_percent(int pct);            /* 百分比跳转（整数） */
+bool reader_seek_permille(int pm);            /* 千分比跳转：0~1000，即 0.0%~100.0% */
 uint32_t reader_offset(void);                 /* 当前页起始偏移 */
 bool reader_seek_offset(uint32_t off);        /* 按偏移跳转（书签用） */
 

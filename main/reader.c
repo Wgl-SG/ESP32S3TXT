@@ -170,22 +170,38 @@ static void skip_blank(rdr_t *r)
     }
 }
 
+static unsigned char *win_get(void);      /* 定义在后面，供 align_to_line_start 复用 */
+
 static long align_to_line_start(long off)
 {
     if (off <= 0) return 0;
-    long start = off - 1024;
-    if (start < 0) start = 0;
-    unsigned char tmp[1024 + 8];
-    fseek(s_f, start, SEEK_SET);
-    size_t n = fread(tmp, 1, sizeof(tmp), s_f);
-    long rel = off - start;
+    if (off >= s_size) return s_size;
 
-    for (long i = (long)n - 1; i >= 0 && i < rel; i--) {
-        if (tmp[i] == '\n') return start + i + 1;
+    unsigned char *win = win_get();
+    if (!win) return off;
+
+    /* 先向前（往文件头方向）找最近的换行：跳转 = 落到这一行的行首，不切句子 */
+    for (long w = 2048; w <= WIN_MAX; w *= 2) {
+        long start = off - w;
+        if (start < 0) start = 0;
+        long want = off - start;
+        if (want <= 0) break;
+        fseek(s_f, start, SEEK_SET);
+        long n = (long)fread(win, 1, (size_t)want, s_f);
+        for (long i = n - 1; i >= 0; i--) {
+            if (win[i] == '\n') return start + i + 1;
+        }
+        if (start == 0) break;
     }
-    /* 窗口内没有换行：向后找最近的换行 */
-    for (long i = rel; i < (long)n; i++) {
-        if (tmp[i] == '\n') return start + i + 1;
+
+    /* 前面整段没有换行（超长段）：向后找最近的换行，宁愿少显示几行也不能从半个字开始 */
+    for (long w = 2048; w <= WIN_MAX; w *= 2) {
+        fseek(s_f, off, SEEK_SET);
+        long n = (long)fread(win, 1, (size_t)w, s_f);
+        for (long i = 0; i < n; i++) {
+            if (win[i] == '\n') return off + i + 1;
+        }
+        if (off + n >= s_size) break;
     }
     return off;
 }
@@ -228,6 +244,111 @@ static long back_page_start(long off)
 }
 
 /* ---------------- 对外接口 ---------------- */
+
+/* 行首禁则：这些标点不能出现在一行开头（否则读起来像句子被切断） */
+static bool cp_no_start(uint32_t cp)
+{
+    switch (cp) {
+    case 0x3001:   /* 、 */
+    case 0x3002:   /* 。 */
+    case 0xFF0C:   /* ， */
+    case 0xFF1B:   /* ； */
+    case 0xFF1A:   /* ： */
+    case 0xFF1F:   /* ？ */
+    case 0xFF01:   /* ！ */
+    case 0xFF09:   /* ） */
+    case 0x300B:   /* 》 */
+    case 0x300D:   /* 」 */
+    case 0x300F:   /* 』 */
+    case 0x3011:   /* 】 */
+    case 0x3015:   /* 〕 */
+    case 0x3017:   /* 〗 */
+    case 0x201D:   /* ” */
+    case 0x2019:   /* ’ */
+    case 0x2026:   /* … */
+    case 0x2014:   /* — */
+    case 0x00B7:   /* · */
+    case 0xFF05:   /* ％ */
+    case 0xFF0E:   /* ． */
+    case 0xFF1D:   /* ＝ */
+    case 0xFF3D:   /* ］ */
+        return true;
+    default:
+        return cp < 0x80 && (cp == ',' || cp == '.' || cp == '!' || cp == '?' ||
+                             cp == ':' || cp == ';' || cp == ')' || cp == ']' ||
+                             cp == '}' || cp == '>' || cp == '%');
+    }
+}
+
+/* 行尾禁则：这些开引号/开括号不能留在一行末尾 */
+static bool cp_no_end(uint32_t cp)
+{
+    switch (cp) {
+    case 0xFF08:   /* （ */
+    case 0x300A:   /* 《 */
+    case 0x300C:   /* 「 */
+    case 0x300E:   /* 『 */
+    case 0x3010:   /* 【 */
+    case 0x3014:   /* 〔 */
+    case 0x3016:   /* 〖 */
+    case 0x201C:   /* “ */
+    case 0x2018:   /* ‘ */
+        return true;
+    default:
+        return cp < 0x80 && (cp == '(' || cp == '[' || cp == '{' || cp == '<');
+    }
+}
+
+/*
+ * 读一行（分页和滚动共用，保证两种模式的行完全一致）：
+ *   - 最多 maxc 个字符；遇到文件里的换行就断行（保留空行）；
+ *   - 折行时做一次避头尾：下一行开头的若是标点，把本行最后一个字挪到下一行跟它作伴；
+ *     本行末尾若是「（《“」这类开引号，也一起挪下去。
+ * 返回字符数，r 停在下一行行首。
+ */
+static int fill_line(rdr_t *r, uint32_t *cps, int maxc, bool *eof)
+{
+    int n = 0;
+    long offs[64];
+    bool hard = false;
+    *eof = false;
+
+    if (maxc > 60) maxc = 60;
+    if (maxc < 1) maxc = 1;
+
+    while (n < maxc) {
+        long pre = rb_tell(r);
+        uint32_t cp;
+        if (decode_char(r, &cp) < 0) { *eof = true; break; }
+        if (cp == '\r') continue;
+        if (cp == '\n') { hard = true; break; }
+        if (cp < 0x20) continue;
+        offs[n] = pre;
+        cps[n] = cp;
+        n++;
+    }
+
+    if (n >= maxc && !hard) {
+        long after = rb_tell(r);
+        uint32_t c2 = 0;
+        bool has2 = (decode_char(r, &c2) >= 0);
+        bool need = false;
+
+        if (has2 && c2 != '\r' && c2 != '\n' && cp_no_start(c2)) need = true;
+        if (!need && n > 1 && cp_no_end(cps[n - 1])) need = true;
+
+        if (need && n > 1) {
+            /* 一直往前退，直到下一行的第一个字符不是禁则标点 */
+            int k = n - 1;
+            while (k > 1 && cp_no_start(cps[k])) k--;
+            n = k;
+            rb_seek(r, offs[k]);
+        } else {
+            rb_seek(r, after);          /* 回到下一行行首 */
+        }
+    }
+    return n;
+}
 
 bool reader_open(const char *path, int cols, int rows)
 {
@@ -304,36 +425,26 @@ int reader_render(char *out, size_t sz)
     skip_blank(r);
 
     size_t o = 0;
-    int rows = 0, col = 0;
+    int rows = 0;
     char u8[4];
+    uint32_t cps[64];
 
     while (rows < s_rows && o + 8 < sz) {
-        long before = rb_tell(r);
-        uint32_t cp;
-        if (decode_char(r, &cp) < 0) { s_last_eof = true; break; }
+        bool eof = false;
+        int n = fill_line(r, cps, s_cols, &eof);
 
-        if (cp == '\r') continue;
-        if (cp == '\n') {
-            out[o++] = '\n';
-            rows++;
-            col = 0;
-            continue;
+        if (n > 0) {
+            for (int i = 0; i < n; i++) {
+                int nb = utf8_encode(cps[i], u8);
+                for (int k = 0; k < nb && o + 2 < sz; k++) out[o++] = u8[k];
+            }
         }
-        if (cp < 0x20) continue;
+        if (o + 2 < sz) out[o++] = '\n';
+        rows++;
 
-        if (col >= s_cols) {                       /* 需要折行 */
-            out[o++] = '\n';
-            rows++;
-            col = 0;
-            if (rows >= s_rows) { rb_seek(r, before); break; }
-        }
-        int n = utf8_encode(cp, u8);
-        for (int i = 0; i < n && o + 2 < sz; i++) out[o++] = u8[i];
-        col++;
+        if (eof) { s_last_eof = true; break; }
     }
 
-    /* 末行补一个换行，避免 LVGL 因最后一行过长再次折行 */
-    if (o > 0 && out[o - 1] != '\n' && o + 2 < sz) out[o++] = '\n';
     out[o] = '\0';
 
     s_next = rb_tell(r);
@@ -374,17 +485,29 @@ int reader_percent(void)
     return (int)p;
 }
 
-bool reader_seek_percent(int pct)
+int reader_permille(void)
+{
+    if (!s_f || s_size <= 1) return 0;
+    if (s_off <= 0) return 0;
+    if (s_next >= s_size) return 1000;                 /* 已经在最后一页 */
+    long long p = ((long long)s_off * 1000 + (s_size - 1) / 2) / (s_size - 1);
+    if (p < 0) p = 0;
+    if (p > 999) p = 999;
+    return (int)p;
+}
+
+/* 按千分比跳转：pm = 0~1000，即 0.0%~100.0%，支持一位小数 */
+bool reader_seek_permille(int pm)
 {
     if (!s_f) return false;
-    if (pct < 0) pct = 0;
-    if (pct > 100) pct = 100;
+    if (pm < 0) pm = 0;
+    if (pm > 1000) pm = 1000;
 
-    if (pct >= 100) {
-        /* 100% 要落在“最后一页的开头”，不能落到 EOF 后面变成空白页 */
+    if (pm >= 1000) {
+        /* 100.0% 要落在“最后一页的开头”，不能落到 EOF 后面变成空白页 */
         s_off = back_page_start(s_size);
     } else {
-        long off = (long)((double)(s_size - 1) * pct / 100.0);
+        long off = (long)((double)(s_size - 1) * pm / 1000.0);
         s_off = align_to_line_start(off);
         if (s_off >= s_size) s_off = back_page_start(s_size);   /* 对齐后越界，退一页 */
     }
@@ -392,6 +515,11 @@ bool reader_seek_percent(int pct)
     s_next = s_off;
     s_hist_n = 0;
     return true;
+}
+
+bool reader_seek_percent(int pct)
+{
+    return reader_seek_permille(pct * 10);
 }
 
 uint32_t reader_offset(void) { return (uint32_t)s_off; }
@@ -419,28 +547,20 @@ int reader_flow(uint32_t off, int max_lines, char *out, size_t cap,
 
     size_t o = 0;
     int lines = 0;
-    char u8[4];
     bool eof = false;
+    char u8[4];
+    uint32_t cps[64];
 
     while (lines < max_lines && o + 8 < cap) {
         long ls = rb_tell(r);
         if (line_off && lines < max_lo) line_off[lines] = (uint32_t)(ls < 0 ? 0 : ls);
 
-        int col = 0;
-        for (;;) {
-            long pre = rb_tell(r);
-            uint32_t cp;
-            if (decode_char(r, &cp) < 0) { eof = true; break; }
-            if (cp == '\r') continue;
-            if (cp == '\n') break;
-            if (cp < 0x20) continue;
-            if (col >= s_cols) {                    /* 本行满，折行 */
-                rb_seek(r, pre);
-                break;
+        int n = fill_line(r, cps, s_cols, &eof);
+        if (n > 0) {
+            for (int i = 0; i < n; i++) {
+                int nb = utf8_encode(cps[i], u8);
+                for (int k = 0; k < nb && o + 2 < cap; k++) out[o++] = u8[k];
             }
-            int n = utf8_encode(cp, u8);
-            for (int i = 0; i < n && o + 2 < cap; i++) out[o++] = u8[i];
-            col++;
         }
         if (o + 1 < cap) out[o++] = '\n';
         lines++;
@@ -480,7 +600,11 @@ bool reader_seek_offset(uint32_t off)
 {
     if (!s_f) return false;
     if ((long)off >= s_size) return false;
-    s_off = (long)off;
+    long o = (long)off;
+    /* 书签/进度是行首偏移，正常不会切字；万一 NVS 里是旧值，也要往前贴到行首 */
+    if (o > 0) o = align_to_line_start(o);
+    if (o < 0 || o >= s_size) o = 0;
+    s_off = o;
     s_next = s_off;
     s_hist_n = 0;
     return true;
