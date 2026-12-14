@@ -1,0 +1,53 @@
+name: Build Firmware
+
+# 触发：推送 main 分支（改 md / 书库不触发）或手动 Run workflow
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - '**.md'
+      - 'books/**'
+  workflow_dispatch:
+
+# 同一分支连续推送时取消上一个未完成的构建
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ESP-IDF v5.4.1 / esp32s3
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # 官方镜像里已装好 ESP-IDF 与 xtensa 工具链，进来直接 idf.py build
+      - name: Build
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.4.1
+          target: esp32s3
+          path: '.'            # 源码不在根目录时改成子目录，如 'lctxt_v3'
+
+      - name: Show result
+        run: |
+          ls -l build/bootloader/bootloader.bin \
+                build/partition_table/partition-table.bin \
+                build/lctxt_reader.bin
+          sha256sum build/lctxt_reader.bin
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-bin
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            build/bootloader/bootloader.bin
+            build/partition_table/partition-table.bin
+            build/lctxt_reader.bin
