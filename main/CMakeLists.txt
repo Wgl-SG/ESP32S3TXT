@@ -1,0 +1,24 @@
+idf_component_register(
+    SRCS
+        "app_main.c"
+        "bsp.c"
+        "gbk.c"
+        "gbk_table.c"
+        "storage.c"
+        "bookmark.c"
+        "reader.c"
+        "ui.c"
+        "logo.c"
+        "font16.c"
+        "font12.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        driver
+        esp_lcd
+        nvs_flash
+        esp_timer
+        littlefs
+        esp_lvgl_port
+        esp_lcd_touch_ft5x06
+        lvgl
+)
