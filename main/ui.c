@@ -1316,7 +1316,8 @@ static void reader_build(void)
         lv_obj_set_style_pad_all(s_txt, 0, 0);
         lv_label_set_long_mode(s_txt, LV_LABEL_LONG_WRAP);
         lv_obj_set_size(s_txt, tw, LV_SIZE_CONTENT);
-        lv_obj_set_pos(s_txt, s_full ? (vw - tw) / 2 : (RD_TEXT_W - tw) / 2, 0);
+        /* 全屏贴左：17 字 = 272 px，屏宽 320，右侧 48 px 空档正好放百分比，不压字 */
+        lv_obj_set_pos(s_txt, s_full ? 0 : (RD_TEXT_W - tw) / 2, 0);
         lv_obj_clear_flag(s_txt, LV_OBJ_FLAG_SCROLLABLE);
     } else {
         /* 整页模式：文字直接放屏幕上，滑动/点击翻页 */
@@ -1329,8 +1330,8 @@ static void reader_build(void)
         lv_label_set_long_mode(s_txt, LV_LABEL_LONG_WRAP);
         lv_obj_set_size(s_txt, tw, th);
         if (s_full)
-            lv_obj_set_pos(s_txt, (BSP_LCD_H_RES - tw) / 2,
-                           (BSP_LCD_V_RES - th) / 2);              /* 全屏铺满，正文上下居中 */
+            lv_obj_set_pos(s_txt, 0,
+                           (BSP_LCD_V_RES - th) / 2);              /* 全屏铺满：贴左、上下居中，右侧留白给百分比 */
         else
             lv_obj_set_pos(s_txt, RD_STRIP_W + (RD_TEXT_W - tw) / 2, 24 + (RD_TEXT_H - th) / 2);
         lv_obj_add_flag(s_txt, LV_OBJ_FLAG_CLICKABLE);
@@ -1340,8 +1341,7 @@ static void reader_build(void)
     }
 
     if (s_full) {
-        lv_obj_add_flag(s_hdr_l, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_hdr_r, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_hdr_l, LV_OBJ_FLAG_HIDDEN);   /* 书名让位，百分比留着 */
         lv_obj_add_flag(s_strip, LV_OBJ_FLAG_HIDDEN);
         if (s_pg_prev) lv_obj_add_flag(s_pg_prev, LV_OBJ_FLAG_HIDDEN);
         if (s_pg_next) lv_obj_add_flag(s_pg_next, LV_OBJ_FLAG_HIDDEN);

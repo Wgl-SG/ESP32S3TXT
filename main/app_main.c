@@ -20,7 +20,7 @@ void app_main(void)
         nvs_flash_init();
     }
 
-    ESP_LOGI(TAG, "%s %s boot", FW_NAME, FW_VERSION);
+    ESP_LOGI(TAG, "%s V%s boot", FW_NAME, FW_VERSION);   /* 串口日志与开机页一致：LCTXT-Reader V1.0 */
 
     bsp_i2c_init();
     bsp_pca9557_init();
