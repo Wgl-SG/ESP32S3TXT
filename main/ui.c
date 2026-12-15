@@ -3,8 +3,12 @@
  *
  * 画面流转：
  *   LOGO(2s，后台挂载 storage 并扫描 txt) → 密码(201306) → 文件列表 → 阅读
- * 阅读界面：左侧功能栏「书签 / 跳转 / 字号 / 全屏 / 亮度 / 返回 / 翻页方式」，右侧正文，
- *          上下滑动翻页，点左半屏上一页、右半屏下一页；全屏时长按正文退出，无按钮。
+ * 阅读界面：左侧功能栏「书签 / 跳转 / 字号 / 阅读方式 / 全屏 / 亮度 / 返回」，按钮 42×58、
+ *          栏内上下滑动（7 个按钮共 434 px，一屏放不下，滑动找）；
+ *          右侧正文，点左半屏上一页、右半屏下一页，上下滑动也能翻页。
+ *          顶栏只有书名和百分比，不放翻页按钮，书名不再被挤成半截。
+ *          全屏时长按正文退出，无按钮。
+ *          字号、阅读方式（整页 / 滚动）、亮度都存 NVS，开机/重开书都还原上次那套。
  */
 #include "ui.h"
 #include "config.h"
@@ -63,8 +67,6 @@ static lv_obj_t *s_txt;
 static lv_obj_t *s_hdr_l;
 static lv_obj_t *s_hdr_r;
 static lv_obj_t *s_strip;
-static lv_obj_t *s_pg_prev;      /* 翻页模式的「上页 / 下页」，只在翻页模式存在 */
-static lv_obj_t *s_pg_next;
 static char      s_rbuf[4096];
 static int       s_px = FONT_BIG_PX;
 static bool      s_full;
@@ -124,7 +126,7 @@ static lv_obj_t *scr_new(void)
     lv_obj_clean(s);
     /* 清屏会把所有子对象一起删掉，这里同步让指针失效，避免换页后用到野指针 */
     s_txt = NULL;      s_hdr_l = NULL;   s_hdr_r = NULL;   s_strip = NULL;
-    s_pg_prev = NULL;  s_pg_next = NULL; s_view = NULL;
+    s_view = NULL;
     s_modal = NULL;    s_mode_lbl = NULL; s_pwd_dots = NULL;
     s_num_lbl = NULL;  s_br_lbl = NULL;  s_br_slider = NULL;
     s_tip = NULL;
@@ -1125,6 +1127,27 @@ static void open_modal_bookmark(void)
 
 /* --- 弹窗：字号（按百分比的字库档位选择，掉电记忆） --- */
 
+/* 阅读方式也掉电记忆：以前只记字号和位置，重开书又被拉回整页，得重新点一次 */
+static void view_save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS_UI, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_i32(h, "view", (int32_t)s_mode);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static void view_load(void)
+{
+    s_mode = 0;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS_UI, NVS_READONLY, &h) == ESP_OK) {
+        int32_t v = 0;
+        if (nvs_get_i32(h, "view", &v) == ESP_OK && (v == 0 || v == 1)) s_mode = (int)v;
+        nvs_close(h);
+    }
+}
+
 static void font_save(void)
 {
     nvs_handle_t h;
@@ -1227,6 +1250,7 @@ static void cb_mode(lv_event_t *e)
     (void)e;
     if (s_mode == 1 && s_view) sc_update_pos();   /* 切走前先记住读到哪一行 */
     s_mode = s_mode ? 0 : 1;
+    view_save();                                  /* 记住这次选的阅读方式 */
     reader_build();
 }
 
@@ -1234,18 +1258,6 @@ static void cb_bright(lv_event_t *e)
 {
     (void)e;
     open_modal_bright();
-}
-
-static void cb_pg_prev(lv_event_t *e)
-{
-    (void)e;
-    go_prev();
-}
-
-static void cb_pg_next(lv_event_t *e)
-{
-    (void)e;
-    go_next();
 }
 
 static void reader_build(void)
@@ -1267,40 +1279,44 @@ static void reader_build(void)
     int tw = cols * s_px;
     int th = rows * lh;
 
-    /* 顶部状态：书名 + 百分比；翻页模式中间再放「上页 / 下页」 */
+    /* 顶部状态：书名 + 百分比。翻页按钮已去掉（点左右半屏和上下滑动都能翻），
+       书名因此可以占满到百分比左边，不再被两个小按钮挤成半截 */
     s_hdr_l = mk_label(s, 2, 3, "", F_SMALL, COL_DIM);
-    lv_obj_set_width(s_hdr_l, s_mode == 0 ? 148 : 268);
+    lv_obj_set_width(s_hdr_l, 268);
     lv_label_set_long_mode(s_hdr_l, LV_LABEL_LONG_DOT);
     s_hdr_r = mk_label(s, 0, 3, "", F_SMALL, COL_DIM);
     lv_obj_align(s_hdr_r, LV_ALIGN_TOP_RIGHT, -2, 3);
 
-    s_pg_prev = s_pg_next = NULL;
-    if (s_mode == 0) {                    /* 整页翻页才有明确的上一页/下一页 */
-        s_pg_prev = mk_btn(s, 154, 2, 38, 20, "上页", F_SMALL, cb_pg_prev, NULL);
-        s_pg_next = mk_btn(s, 196, 2, 38, 20, "下页", F_SMALL, cb_pg_next, NULL);
-    }
-
-    /* 左侧功能栏：书签 / 跳转 / 字号 / 全屏 / 亮度 / 返回 / 翻页方式（7 个，28 px 高，间距 2） */
+    /* 左侧功能栏：7 个按钮，42×58（46 太短，两个字挤在窄条里容易点错）。
+       7×(58+4) = 434 px 远超 216 px 可视区，所以在栏内上下滑动找按钮；
+       滚动条关掉，44 px 栏宽一像素都不浪费 */
     s_strip = lv_obj_create(s);
     lv_obj_set_pos(s_strip, 0, 24);
     lv_obj_set_size(s_strip, RD_STRIP_W, 216);
     lv_obj_set_style_bg_opa(s_strip, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_strip, 0, 0);
-    lv_obj_set_style_pad_all(s_strip, 0, 0);
-    lv_obj_clear_flag(s_strip, LV_OBJ_FLAG_SCROLLABLE);
-    mk_btn(s_strip, 2, 2,   40, 28, "书签", F_BIG, cb_bm, NULL);
-    mk_btn(s_strip, 2, 32,  40, 28, "跳转", F_BIG, cb_jump, NULL);
-    mk_btn(s_strip, 2, 62,  40, 28, "字号", F_BIG, cb_font, NULL);
-    mk_btn(s_strip, 2, 92,  40, 28, "全屏", F_BIG, cb_full, NULL);
-    mk_btn(s_strip, 2, 122, 40, 28, "亮度", F_BIG, cb_bright, NULL);
-    mk_btn(s_strip, 2, 152, 40, 28, "返回", F_BIG, cb_back, NULL);
+    lv_obj_set_style_pad_all(s_strip, 1, 0);
+    lv_obj_set_style_pad_row(s_strip, 4, 0);
+    lv_obj_set_flex_flow(s_strip, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scroll_dir(s_strip, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(s_strip, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_clear_flag(s_strip, LV_OBJ_FLAG_SCROLL_ELASTIC);
 
-    lv_obj_t *mb = mk_btn(s_strip, 2, 182, 40, 28, "", F_BIG, cb_mode, NULL);
+    /* 顺序按用得多的在前：书签 / 跳转 / 字号 / 阅读方式 / 全屏 / 亮度 / 返回 */
+    mk_btn(s_strip, 0, 0, 42, 58, "书签", F_BIG, cb_bm, NULL);
+    mk_btn(s_strip, 0, 0, 42, 58, "跳转", F_BIG, cb_jump, NULL);
+    mk_btn(s_strip, 0, 0, 42, 58, "字号", F_BIG, cb_font, NULL);
+
+    lv_obj_t *mb = mk_btn(s_strip, 0, 0, 42, 58, "", F_BIG, cb_mode, NULL);
     s_mode_lbl = lv_label_create(mb);
     lv_label_set_text(s_mode_lbl, s_mode ? "滚动" : "翻页");
     lv_obj_set_style_text_font(s_mode_lbl, F_BIG, 0);
     lv_obj_set_style_text_color(s_mode_lbl, COL_TXT, 0);
     lv_obj_center(s_mode_lbl);
+
+    mk_btn(s_strip, 0, 0, 42, 58, "全屏", F_BIG, cb_full, NULL);
+    mk_btn(s_strip, 0, 0, 42, 58, "亮度", F_BIG, cb_bright, NULL);
+    mk_btn(s_strip, 0, 0, 42, 58, "返回", F_BIG, cb_back, NULL);
 
     if (s_mode == 1) {
         /* 滚动模式：容器负责滚动，文本在容器里连续排布 */
@@ -1357,8 +1373,6 @@ static void reader_build(void)
     if (s_full) {
         lv_obj_add_flag(s_hdr_l, LV_OBJ_FLAG_HIDDEN);   /* 书名让位，百分比留着 */
         lv_obj_add_flag(s_strip, LV_OBJ_FLAG_HIDDEN);
-        if (s_pg_prev) lv_obj_add_flag(s_pg_prev, LV_OBJ_FLAG_HIDDEN);
-        if (s_pg_next) lv_obj_add_flag(s_pg_next, LV_OBJ_FLAG_HIDDEN);
 
         /* 全屏不放按钮：进来给一句 2.5 秒就消失的提示，之后长按正文退出 */
         lv_obj_t *tip = mk_label(s, 2, BSP_LCD_V_RES - 18, "长按正文可退出全屏", F_SMALL,
@@ -1386,7 +1400,7 @@ void ui_start(void)
     s_full = false;
     s_modal = NULL;
     s_stage = 0;
-    s_mode = 0;
+    view_load();              /* 上次选的是翻页还是滚动，开机就还原；以前这里写死 0，等于没记住 */
     s_view = NULL;
     s_sc_lines = 0;
     bright_load();            /* 先读出上次的亮度，LOGO 页点亮背光时直接用 */
