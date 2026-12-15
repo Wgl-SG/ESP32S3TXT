@@ -1,0 +1,30 @@
+name: Sync Source
+
+on:
+  push:
+    paths:
+      - '.github/workflows/sync.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch and extract source
+        run: |
+          curl -fsSL -o /tmp/src.zip "https://aka.doubaocdn.com/s/itD9P07rTu"
+          unzip -o -q /tmp/src.zip -d /tmp/src
+          cp -rf /tmp/src/lctxt_v3/. .
+          rm -rf /tmp/src /tmp/src.zip
+
+      - name: Commit and push
+        run: |
+          git config user.name "sync-bot"
+          git config user.email "sync-bot@users.noreply.github.com"
+          git add -A
+          git commit -m "sync: code review fixes (bookmark name, pwd timer, async lock, hdr dedupe)" || echo "nothing to commit"
+          git push origin HEAD:main
