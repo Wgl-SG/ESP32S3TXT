@@ -4,7 +4,7 @@
  * 画面流转：
  *   LOGO(2s，后台挂载 storage 并扫描 txt) → 密码(201306) → 文件列表 → 阅读
  * 阅读界面：左侧功能栏「书签 / 跳转 / 字号 / 全屏 / 亮度 / 返回 / 翻页方式」，右侧正文，
- *          上下滑动翻页，点左半屏上一页、右半屏下一页；全屏时右上角有「退出全屏」。
+ *          上下滑动翻页，点左半屏上一页、右半屏下一页；全屏时长按正文退出，无按钮。
  */
 #include "ui.h"
 #include "config.h"
@@ -67,6 +67,7 @@ static lv_obj_t *s_pg_next;
 static char      s_rbuf[4096];
 static int       s_px = FONT_BIG_PX;
 static bool      s_full;
+static lv_obj_t *s_tip;          /* 全屏提示条：定时器要删它，必须能被清屏同步作废 */
 static lv_obj_t *s_modal;
 static int      s_stage;      /* 0=LOGO 1=密码 2=文件 3=阅读 */
 
@@ -124,6 +125,7 @@ static lv_obj_t *scr_new(void)
     s_pg_prev = NULL;  s_pg_next = NULL; s_view = NULL;
     s_modal = NULL;    s_mode_lbl = NULL; s_pwd_dots = NULL;
     s_num_lbl = NULL;  s_br_lbl = NULL;  s_br_slider = NULL;
+    s_tip = NULL;
     lv_obj_set_style_bg_color(s, COL_BG, 0);
     lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(s, 0, 0);
@@ -643,9 +645,14 @@ static void cb_gesture(lv_event_t *e)
 /* 全屏没有按钮，进全屏时给一句 2 秒就消失的提示，避免“不知道怎么退出去” */
 static void full_tip_clear(lv_timer_t *t)
 {
-    lv_timer_del(t);
     lv_obj_t *l = (lv_obj_t *)t->user_data;
-    if (l && lv_obj_is_valid(l)) lv_obj_del(l);
+    lv_timer_del(t);
+    /* 中途退出全屏会重建界面，提示条早被删掉；s_tip 一并在 scr_new 里清空，
+     * 所以这里只删“还是自己那一条”的对象，绝不会误删重建后的同名控件 */
+    if (l && l == s_tip) {
+        s_tip = NULL;
+        lv_obj_del(l);
+    }
 }
 
 static void cb_long_press(lv_event_t *e)
@@ -1284,9 +1291,9 @@ static void reader_build(void)
     if (s_mode == 1) {
         /* 滚动模式：容器负责滚动，文本在容器里连续排布 */
         int vx = s_full ? 0 : RD_STRIP_W;
-        int vy = s_full ? 22 : 24;                     /* 全屏也留 22 px 给右上角「退出」 */
+        int vy = s_full ? 0 : 24;                      /* 全屏铺满，顶上不再留空带 */
         int vw = s_full ? BSP_LCD_H_RES : RD_TEXT_W;
-        int vh = s_full ? (BSP_LCD_V_RES - 22) : RD_TEXT_H;
+        int vh = s_full ? BSP_LCD_V_RES : RD_TEXT_H;
 
         s_view = lv_obj_create(s);
         lv_obj_set_pos(s_view, vx, vy);
@@ -1322,7 +1329,8 @@ static void reader_build(void)
         lv_label_set_long_mode(s_txt, LV_LABEL_LONG_WRAP);
         lv_obj_set_size(s_txt, tw, th);
         if (s_full)
-            lv_obj_set_pos(s_txt, (BSP_LCD_H_RES - tw) / 2, 22);   /* 顶部 22 px 留给「退出」 */
+            lv_obj_set_pos(s_txt, (BSP_LCD_H_RES - tw) / 2,
+                           (BSP_LCD_V_RES - th) / 2);              /* 全屏铺满，正文上下居中 */
         else
             lv_obj_set_pos(s_txt, RD_STRIP_W + (RD_TEXT_W - tw) / 2, 24 + (RD_TEXT_H - th) / 2);
         lv_obj_add_flag(s_txt, LV_OBJ_FLAG_CLICKABLE);
@@ -1338,14 +1346,17 @@ static void reader_build(void)
         if (s_pg_prev) lv_obj_add_flag(s_pg_prev, LV_OBJ_FLAG_HIDDEN);
         if (s_pg_next) lv_obj_add_flag(s_pg_next, LV_OBJ_FLAG_HIDDEN);
 
-        /* 全屏时右上角常驻一个「退出」：长按虽也能退，但很多人摸不到这个手势 */
-        lv_obj_t *ex = mk_btn(s, BSP_LCD_H_RES - 70, 1, 66, 20, "退出", F_SMALL, cb_full, NULL);
-        btn_style(ex, lv_color_hex(0x3a3a4a));
-
-        lv_obj_t *tip = mk_label(s, 0, 3, "点右上角退出 / 长按正文退出", F_SMALL, lv_color_hex(0x777777));
-        lv_obj_set_width(tip, 240);
-        lv_obj_set_style_text_align(tip, LV_TEXT_ALIGN_LEFT, 0);
-        lv_obj_set_pos(tip, 4, 4);
+        /* 全屏不放按钮：进来给一句 2.5 秒就消失的提示，之后长按正文退出 */
+        lv_obj_t *tip = mk_label(s, 2, BSP_LCD_V_RES - 18, "长按正文可退出全屏", F_SMALL,
+                                 lv_color_hex(0xE6E6E6));
+        lv_obj_set_style_bg_color(tip, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_opa(tip, LV_OPA_60, 0);
+        lv_obj_set_style_pad_left(tip, 4, 0);
+        lv_obj_set_style_pad_right(tip, 4, 0);
+        lv_obj_set_style_pad_top(tip, 2, 0);
+        lv_obj_set_style_pad_bottom(tip, 2, 0);
+        lv_obj_set_style_radius(tip, 4, 0);
+        s_tip = tip;
         lv_timer_create(full_tip_clear, 2500, tip);
     }
 
