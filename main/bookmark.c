@@ -25,32 +25,33 @@ static void key_of(int i, char *k, size_t n)
     snprintf(k, n, "b%02d", i);
 }
 
-static void bm_write(int i)
+/* 书名比较：name 存在 BM_NAME_LEN 里，超长会被截断，
+ * 用整串 strcmp 比就永远不相等（长书名会重复加书签、也删不掉） */
+bool bookmark_name_eq(const char *a, const char *b)
 {
-    char k[8];
-    key_of(i, k, sizeof(k));
-    nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
-    nvs_set_blob(h, k, &s_bm[i], sizeof(bm_t));
-    nvs_commit(h);
-    nvs_close(h);
+    if (!a || !b) return false;
+    return strncmp(a, b, BM_NAME_LEN - 1) == 0;
 }
 
-static void bm_erase(int i)
-{
-    char k[8];
-    key_of(i, k, sizeof(k));
-    nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
-    nvs_erase_key(h, k);
-    nvs_commit(h);
-    nvs_close(h);
-}
-
+/* 一次操作只开关一次 NVS：以前每条都 open/commit/close，
+ * 加到 32 条就是 32 次开关 + 33 次提交，写一条书签要等几百毫秒 */
 static void bm_save(void)
 {
-    for (int i = 0; i < s_n; i++) bm_write(i);
-    bm_erase(s_n);                       /* 删掉多出来的那条（数量减少时） */
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
+
+    for (int i = 0; i < s_n; i++) {
+        char k[8];
+        key_of(i, k, sizeof(k));
+        nvs_set_blob(h, k, &s_bm[i], sizeof(bm_t));
+    }
+    if (s_n < BM_MAX_ITEM) {              /* 删掉多出来的那条（数量减少时） */
+        char k[8];
+        key_of(s_n, k, sizeof(k));
+        nvs_erase_key(h, k);
+    }
+    nvs_commit(h);
+    nvs_close(h);
 }
 
 void bookmark_init(void)
@@ -96,7 +97,7 @@ bool bookmark_get(int i, char *name, size_t nsz, uint32_t *off, uint16_t *pct)
 bool bookmark_exists(const char *name, uint32_t off)
 {
     for (int i = 0; i < s_n; i++) {
-        if (s_bm[i].off == off && strcmp(s_bm[i].name, name) == 0) return true;
+        if (s_bm[i].off == off && bookmark_name_eq(s_bm[i].name, name)) return true;
     }
     return false;
 }
@@ -132,7 +133,7 @@ bool bookmark_del(int i)
 bool bookmark_remove_at(const char *name, uint32_t off)
 {
     for (int i = 0; i < s_n; i++) {
-        if (s_bm[i].off == off && strcmp(s_bm[i].name, name) == 0) return bookmark_del(i);
+        if (s_bm[i].off == off && bookmark_name_eq(s_bm[i].name, name)) return bookmark_del(i);
     }
     return false;
 }

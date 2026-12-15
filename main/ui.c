@@ -13,6 +13,7 @@
 #include "bookmark.h"
 #include "reader.h"
 #include "lvgl.h"
+#include "esp_lvgl_port.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,6 +70,7 @@ static int       s_px = FONT_BIG_PX;
 static bool      s_full;
 static lv_obj_t *s_tip;          /* 全屏提示条：定时器要删它，必须能被清屏同步作废 */
 static lv_obj_t *s_modal;
+static lv_timer_t *s_pwd_timer;   /* 密码错误提示的定时器，清屏时要一起作废 */
 static int      s_stage;      /* 0=LOGO 1=密码 2=文件 3=阅读 */
 
 /* ---- 屏幕亮度：10~100，存 NVS，开机还原 ---- */
@@ -126,6 +128,7 @@ static lv_obj_t *scr_new(void)
     s_modal = NULL;    s_mode_lbl = NULL; s_pwd_dots = NULL;
     s_num_lbl = NULL;  s_br_lbl = NULL;  s_br_slider = NULL;
     s_tip = NULL;
+    if (s_pwd_timer) { lv_timer_del(s_pwd_timer); s_pwd_timer = NULL; }
     lv_obj_set_style_bg_color(s, COL_BG, 0);
     lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(s, 0, 0);
@@ -372,7 +375,11 @@ static void load_task(void *arg)
         t_fsize[j + 1] = sz;
     }
     ESP_LOGI(TAG, "found %d txt", t_fcnt);
-    lv_async_call(on_list_ready, NULL);
+    /* lv_async_call 会改 LVGL 内部的 async 链表，不能在别的任务里裸调 */
+    if (lvgl_port_lock(0)) {
+        lv_async_call(on_list_ready, NULL);
+        lvgl_port_unlock();
+    }
     vTaskDelete(NULL);
 }
 
@@ -423,6 +430,7 @@ static void pwd_dots_refresh(void)
 static void pwd_err_clear(lv_timer_t *t)
 {
     lv_timer_del(t);
+    if (t == s_pwd_timer) s_pwd_timer = NULL;
     if (!s_pwd_dots || !lv_obj_is_valid(s_pwd_dots)) return;
     lv_obj_set_style_text_color(s_pwd_dots, COL_ACC, 0);
     pwd_dots_refresh();
@@ -457,7 +465,8 @@ static void pwd_key_cb(lv_event_t *e)
             /* 用同一行显示错误，不和密码圆点叠字 */
             lv_obj_set_style_text_color(s_pwd_dots, COL_ERR, 0);
             lv_label_set_text(s_pwd_dots, "密码错误");
-            lv_timer_create(pwd_err_clear, 900, NULL);
+            if (s_pwd_timer) lv_timer_del(s_pwd_timer);
+            s_pwd_timer = lv_timer_create(pwd_err_clear, 900, NULL);
         } else {
             pwd_dots_refresh();
         }
@@ -602,10 +611,15 @@ static void hdr_refresh(void)
 {
     if (s_hdr_l) lv_label_set_text(s_hdr_l, reader_name());
     if (s_hdr_r) {
+        static char last[24];
         char b[24];
         int pm = reader_permille();
         snprintf(b, sizeof(b), "%d.%d%%", pm / 10, pm % 10);
-        lv_label_set_text(s_hdr_r, b);
+        /* 滚动时每像素都会走到这里，文字没变就别再 set（省一次重排 + 重绘） */
+        if (strcmp(b, last) != 0) {
+            snprintf(last, sizeof(last), "%s", b);
+            lv_label_set_text(s_hdr_r, b);
+        }
     }
 }
 
@@ -1035,7 +1049,7 @@ static void bm_item_cb(lv_event_t *e)
     uint32_t off;
     uint16_t pct;
     if (!bookmark_get(i, nm, sizeof(nm), &off, &pct)) return;
-    if (strcmp(nm, reader_name()) != 0) return;      /* 别的书的书签，只展示 */
+    if (!bookmark_name_eq(nm, reader_name())) return;  /* 别的书的书签，只展示 */
     modal_close();
     if (reader_seek_offset(off)) reader_show();
 }
@@ -1078,7 +1092,7 @@ static void open_modal_bookmark(void)
         uint32_t off;
         uint16_t pct;
         if (!bookmark_get(i, nm, sizeof(nm), &off, &pct)) continue;
-        bool same = (strcmp(nm, reader_name()) == 0);
+        bool same = bookmark_name_eq(nm, reader_name());
 
         /* 一行 = 书签本体（点击跳转） + 右侧「删」按钮，删按钮在父容器里另放一个按钮 */
         lv_obj_t *row = lv_obj_create(list);

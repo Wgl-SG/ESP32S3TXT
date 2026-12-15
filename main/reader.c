@@ -38,7 +38,6 @@ static long  s_size;
 static int   s_cols = 17, s_rows = 10;
 static long  s_off;
 static long  s_next;
-static bool  s_last_eof;
 static char  s_name[96];
 
 static long s_hist[HIST_MAX];
@@ -466,7 +465,6 @@ bool reader_open(const char *path, int cols, int rows)
     s_off = skip;
     s_next = skip;
     s_hist_n = 0;
-    s_last_eof = false;
 
     const char *bn = strrchr(path, '/');
     snprintf(s_name, sizeof(s_name), "%s", bn ? bn + 1 : path);
@@ -527,7 +525,7 @@ int reader_render(char *out, size_t sz)
         if (o + 2 < sz) out[o++] = '\n';
         rows++;
 
-        if (eof) { s_last_eof = true; break; }
+        if (eof) break;
     }
 
     out[o] = '\0';

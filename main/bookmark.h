@@ -27,3 +27,6 @@ bool bookmark_del(int i);
 bool bookmark_remove_at(const char *name, uint32_t off);
 
 bool bookmark_exists(const char *name, uint32_t off);
+
+/* 书名比较（按 BM_NAME_LEN 截断后比，长书名不会因截断而永远不相等） */
+bool bookmark_name_eq(const char *a, const char *b);
