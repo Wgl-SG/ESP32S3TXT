@@ -14,6 +14,8 @@ static const char *TAG = "main";
 
 void app_main(void)
 {
+    bsp_backlight_early_off();      /* 第一件事：拉灭背光，别把未初始化的面板照出来 */
+
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         nvs_flash_erase();

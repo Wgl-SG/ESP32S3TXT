@@ -405,6 +405,18 @@ static int fill_line(rdr_t *r, uint32_t *cps, int maxc, bool *eof)
             rb_seek(r, offs[k]);
         } else {
             rb_seek(r, after);          /* 回到下一行行首 */
+            /* 段落的最后一行正好排满 maxc 个字时，段尾的换行符就卡在这里：
+             * 如果只回到行首不消费它，下一次 fill_line 会立刻读到 '\n' 并返回 0 个字符，
+             * 屏幕上就多出一条空白行（页里会看到「两行字中间空了一行」，还少吃一行正文）。
+             * 这里按编码步长把这个段尾换行吃掉（UTF-16 一次 2 字节，CRLF 成对吃），
+             * 但遇到第二个换行就停下——源码里段落之间的空行是排版，不能一起吃掉。 */
+            if (has2 && (c2 == '\n' || c2 == '\r')) {
+                uint32_t cp = 0;
+                if (decode_char(r, &cp) >= 0 && cp == '\r') {   /* CRLF：再看一个是不是 '\n' */
+                    long before = rb_tell(r);
+                    if (decode_char(r, &cp) < 0 || cp != '\n') rb_seek(r, before);
+                }
+            }
         }
     }
     return n;

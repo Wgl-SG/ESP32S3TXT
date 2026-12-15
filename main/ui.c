@@ -392,6 +392,21 @@ static void splash_timeout(lv_timer_t *t)
     maybe_next_stage();
 }
 
+/* esp_lvgl_port 的刷屏是异步的：flush_cb 把像素丢给 SPI 就返回，真正的完成在
+ * on_color_trans_done 回调里调 lv_disp_flush_ready。lv_refr_now() 返回时最后一条
+ * 320×20 的传输可能还在空中，此时点亮背光就会提前露出半帧上一屏的内容。
+ * 这里等 draw_buf->flushing 归零（最后一笔真的写进 GRAM 了）再开显示。 */
+static void wait_flush_done(uint32_t timeout_ms)
+{
+    lv_disp_t *d = lv_disp_get_default();
+    if (!d || !d->driver || !d->driver->draw_buf) return;
+    uint32_t t0 = lv_tick_get();
+    while (d->driver->draw_buf->flushing) {
+        if (lv_tick_elaps(t0) >= timeout_ms) break;
+        vTaskDelay(1);
+    }
+}
+
 static void ui_splash(void)
 {
     lv_obj_t *s = scr_new();
@@ -410,8 +425,13 @@ static void ui_splash(void)
     s_list_ready = false;
     lv_timer_create(splash_timeout, 2000, NULL);
 
-    /* LOGO 页先刷到屏上，再点背光：避免上电白屏/花屏闪一下 */
+    /* 顺序很重要：先把 LOGO 页整帧刷进 GRAM（此时面板还是 DISPOFF），
+     * 确认最后一笔 SPI 传输落地，再打开显示、点亮背光。
+     * 这样上电后屏幕第一次亮起来看到的一定是这张 LOGO 页，
+     * 不会先闪一屏未初始化的乱码。 */
     lv_refr_now(NULL);
+    wait_flush_done(60);
+    bsp_lcd_display_on();
     bsp_backlight_set(s_bright);          /* 用上次存的亮度，没有就是 100% */
     xTaskCreatePinnedToCore(load_task, "load", 8192, NULL, 4, NULL, 1);
 }

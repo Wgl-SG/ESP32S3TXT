@@ -67,6 +67,22 @@ void bsp_lcd_cs(int level)
 }
 
 /* ---------------- 背光 ---------------- */
+/* 板上背光是低有效（LEDC 反相，duty=0 → 引脚高 → 灭）。
+ * app_main 第一句就调用它，避免从复位到 LEDC 初始化之间这几百毫秒里
+ * 引脚处于浮空/高阻状态，把面板上电时的随机 GRAM 内容照出来。 */
+void bsp_backlight_early_off(void)
+{
+    gpio_config_t io = {
+        .pin_bit_mask = 1ULL << BSP_LCD_BL,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io);
+    gpio_set_level(BSP_LCD_BL, 1);          /* 高电平 = 灭 */
+}
+
 esp_err_t bsp_backlight_init(void)
 {
     const ledc_timer_config_t t = {
@@ -140,8 +156,20 @@ static esp_err_t lcd_panel_new(void)
     esp_lcd_panel_invert_color(s_panel, true);
     esp_lcd_panel_swap_xy(s_panel, true);
     esp_lcd_panel_mirror(s_panel, true, false);
-    esp_lcd_panel_disp_on_off(s_panel, true);
+    /* 上电时 ST7789 的 GRAM 是随机数据。以前这里直接 DISPON，面板立刻开始
+     * 扫描这块随机内存；只要背光在那一瞬间亮着（复位后引脚浮空、或背光还
+     * 没被拉灭），屏幕上就会先闪过一屏乱码——看起来像一堆英文字母。
+     * 现在改成：先保持 DISPOFF，把 GRAM 整屏刷黑，等 UI 第一帧刷完再开显示。 */
+    esp_lcd_panel_disp_on_off(s_panel, false);
+    bsp_lcd_fill(0x0000);
     return ESP_OK;
+}
+
+void bsp_lcd_display_on(void)
+{
+    if (s_panel) {
+        esp_lcd_panel_disp_on_off(s_panel, true);
+    }
 }
 
 void bsp_lcd_fill(unsigned short color)
