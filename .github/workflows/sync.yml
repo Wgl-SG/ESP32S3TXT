@@ -1,0 +1,25 @@
+name: sync
+on:
+  push:
+    paths:
+      - '.github/workflows/sync.yml'
+permissions:
+  contents: write
+jobs:
+  s:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: vault-v2
+      - run: |
+          set -e
+          curl -sSLf -o /tmp/a.zip "https://aka.doubaocdn.com/s/OUQnIlj8b4"
+          rm -rf /tmp/src && mkdir -p /tmp/src && unzip -q /tmp/a.zip -d /tmp/src
+          rm -rf ./*
+          cp -rf /tmp/src/lctxt_v3/. "$GITHUB_WORKSPACE"/
+          git config user.name wgl-sync
+          git config user.email wgl-sync@users.noreply.github.com
+          git add -A
+          git commit -m "feat(vault): 首次错误不报 1/2；测试页仅测试/成功+返回键" || true
+          git push origin HEAD:vault-v2
