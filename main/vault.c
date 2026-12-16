@@ -57,6 +57,16 @@ static bool     s_unlocked;
 static volatile int  s_wipe_pct = -1;
 static volatile bool s_wipe_done;
 
+/* 覆盖用缓冲：必须落在内部 RAM。
+ * 本机 sdkconfig 是 CONFIG_SPIRAM_MODE_OCT=y —— 八线 PSRAM 与 flash 共用 cache，
+ * esp_partition_write 是在“关掉 cache”的临界区里逐块从源缓冲取数据的；源缓冲一旦在
+ * PSRAM 上，这一读就是 LoadStoreError → panic → 重启。
+ * 原来用 heap_caps_malloc(..., MALLOC_CAP_8BIT) 取缓冲，开了 CONFIG_SPIRAM_USE_MALLOC
+ * 之后完全可能分到 PSRAM，于是擦除走到随机覆盖（16%）就崩，且 NVS 里的 wipe 标记已经
+ * 落了盘 → 每次开机都重跑、每次都崩，表现就是“输错两次密码后黑屏，插电也没反应”。
+ * 改成 .bss 里的静态数组，链接进 DRAM，彻底不经过堆分配。 */
+static uint8_t s_fill[16384] __attribute__((aligned(4)));
+
 /* ---------------- 头部 ---------------- */
 
 void vault_init(void)
@@ -298,21 +308,38 @@ void vault_free(uint8_t *p)
 
 /* ---------------- 擦除 ---------------- */
 
+/* 自动续擦的尝试次数：开机后台续擦最多跑 2 次。
+ * 这条是为了“永不变砖”——万一续擦本身在某种机器上还是崩，标记 wipe=1 会永远留着、
+ * 每次开机都重跑、每次都重启，用户看到的就是彻底黑屏。有计数兜底，最多黑两次，
+ * 之后开机不再自动擦（相册保持已销毁状态），手动进相册仍可触发销毁。 */
+#define NVS_KEY_WTRY "wtry"
+static int wipe_attempts_get(void)
+{
+    nvs_handle_t h;
+    int8_t v = 0;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) return 0;
+    nvs_get_i8(h, NVS_KEY_WTRY, &v);
+    nvs_close(h);
+    return v < 0 ? 0 : v;
+}
+static void wipe_attempts_set(int n)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_i8(h, NVS_KEY_WTRY, (int8_t)(n < 0 ? 0 : (n > 100 ? 100 : n)));
+    nvs_commit(h);
+    nvs_close(h);
+}
+
 /* 只擦 VAULT_SIZE 这一段：0x320000 ~ 0x520000，碰不到 littlefs（0x520000 起）和 NVS（0x9000） */
 static void wipe_do(void)
 {
     const int erase_chunks = VAULT_SIZE / 0x10000;             /* 2 MB → 32 块 */
-
-    /* 覆盖用缓冲：优先 16 KB，内部 RAM 紧张时退到 4 KB。
-     * 以前 16 KB 分不到就直接跳过随机覆盖，进度照样走到 90%，等于悄悄少擦一遍。 */
-    int  bsz = 16384;
-    uint8_t *rnd = (uint8_t *)heap_caps_malloc((size_t)bsz, MALLOC_CAP_8BIT);
-    if (!rnd) rnd = (uint8_t *)malloc((size_t)bsz);
-    if (!rnd) { bsz = 4096; rnd = (uint8_t *)malloc((size_t)bsz); }
-    const int fill_chunks = VAULT_SIZE / bsz;                  /* 16 KB → 128 块，4 KB → 512 块 */
+    const int bsz = (int)sizeof(s_fill);                       /* 16 KB，内部 RAM 静态缓冲 */
+    const int fill_chunks = VAULT_SIZE / bsz;                  /* 128 块 */
+    int errs = 0;
 
     if (!s_ready) {
-        if (rnd) free(rnd);
         s_wipe_pct = 90;
         s_wipe_done = true;
         return;
@@ -323,27 +350,25 @@ static void wipe_do(void)
         esp_err_t err = esp_partition_erase_range(s_part,
                                                   VAULT_PART_OFF + (uint32_t)i * 0x10000,
                                                   0x10000);
-        if (err != ESP_OK) ESP_LOGW(TAG, "erase %d err %d", i, err);
+        if (err != ESP_OK) { errs++; ESP_LOGW(TAG, "erase %d err %d", i, err); }
         s_wipe_pct = (i + 1) * 16 / erase_chunks;
-        vTaskDelay(1);
+        vTaskDelay(2);                       /* 让出 flash 总线给 LVGL 刷屏 */
     }
     /* 头部先没了，之后就算掉电也读不出条目表 */
     memset(&s_hdr, 0, sizeof(s_hdr));
 
     /* 2) 随机数据覆盖，16~90% */
-    if (rnd) {
-        for (int i = 0; i < fill_chunks; i++) {
-            crypto_random(rnd, (size_t)bsz);
-            esp_err_t err = esp_partition_write(s_part, VAULT_PART_OFF + (uint32_t)i * (uint32_t)bsz,
-                                                rnd, (size_t)bsz);
-            if (err != ESP_OK) ESP_LOGW(TAG, "fill %d err %d", i, err);
-            s_wipe_pct = 16 + (i + 1) * 74 / fill_chunks;
-            vTaskDelay(1);
-        }
-        memset(rnd, 0, (size_t)bsz);
-        free(rnd);
+    for (int i = 0; i < fill_chunks; i++) {
+        crypto_random(s_fill, (size_t)bsz);
+        esp_err_t err = esp_partition_write(s_part, VAULT_PART_OFF + (uint32_t)i * (uint32_t)bsz,
+                                            s_fill, (size_t)bsz);
+        if (err != ESP_OK) { errs++; ESP_LOGW(TAG, "fill %d err %d", i, err); }
+        s_wipe_pct = 16 + (i + 1) * 74 / fill_chunks;
+        vTaskDelay(1);
     }
+    memset(s_fill, 0, sizeof(s_fill));
 
+    if (errs) ESP_LOGW(TAG, "wipe finished with %d error(s)", errs);
     s_wipe_pct = 90;
     s_wipe_done = true;
     ESP_LOGI(TAG, "wipe done");
@@ -365,8 +390,10 @@ void vault_wipe_start(void)
      * 以前只在跑到 100% 才写这个标记，等于“断电不续擦”，开机自检永远是空的；
      * 现在改成动手前写，哪怕擦到一半复位，下次开机 resume_task 也会静默擦完。 */
     vault_wipe_flag_set(true);
+    wipe_attempts_set(0);                 /* 手动销毁：重新计数 */
     vault_lock();
-    xTaskCreate(wipe_task, "wipe", 6144, NULL, 5, NULL);
+    /* 优先级 2 < LVGL 的 4：擦除永远让位给刷屏，界面才不会“假死” */
+    xTaskCreate(wipe_task, "wipe", 8192, NULL, 2, NULL);
 }
 
 int vault_wipe_pct(void)
@@ -415,20 +442,35 @@ bool vault_check_wiped(void)
 static void resume_task(void *arg)
 {
     (void)arg;
+    /* 先让 LOGO 页刷完、背光点亮：擦除会长时间占用 flash，不能抢开机渲染，
+     * 否则用户看到的就是“插电就黑屏”，分不清是在擦还是死机 */
+    vTaskDelay(pdMS_TO_TICKS(1500));
+
     if (vault_check_wiped()) {          /* 已经干净：清标记收工 */
         vault_wipe_flag_set(false);
+        wipe_attempts_set(0);
         vTaskDelete(NULL);
         return;
     }
-    ESP_LOGW(TAG, "vault not fully wiped, resume in background");
+    int n = wipe_attempts_get();
+    if (n >= 2) {                        /* 兜底：不再自动重试，保证能正常开机 */
+        ESP_LOGE(TAG, "auto-resume stops after %d attempt(s); manual wipe still works", n);
+        vTaskDelete(NULL);
+        return;
+    }
+    wipe_attempts_set(n + 1);
+    ESP_LOGW(TAG, "vault not fully wiped, resume in background (attempt %d)", n + 1);
     s_wipe_pct = 0;
     s_wipe_done = false;
     wipe_do();                          /* 整段重新擦 + 随机覆盖 */
-    if (vault_check_wiped()) vault_wipe_flag_set(false);
+    if (vault_check_wiped()) {
+        vault_wipe_flag_set(false);
+        wipe_attempts_set(0);
+    }
     vTaskDelete(NULL);
 }
 
 void vault_wipe_resume(void)
 {
-    xTaskCreate(resume_task, "wipe_resume", 6144, NULL, 3, NULL);
+    xTaskCreate(resume_task, "wipe_resume", 8192, NULL, 2, NULL);
 }
