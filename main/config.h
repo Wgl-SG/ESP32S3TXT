@@ -13,7 +13,7 @@
 /* ================= 解锁密码（6 位数字，输入哪组进哪个功能） ================= */
 #define PWD_LEN        6
 #define PWD_READER     "201306"     /* 阅读器 */
-#define PWD_GAME       "888888"     /* 2048 小游戏 */
+#define PWD_GAME       "888888"     /* 游戏菜单（五子棋 / 飞机大战） */
 #define PWD_VAULT      "999999"     /* 加密相册（还要再输字母密钥） */
 
 /* ================= 加密相册区（factory 分区尾部的 2 MB） =================
@@ -21,6 +21,9 @@
  * 正好到 0x500000，与 littlefs（0x520000）之间还留 128 KB 空档，谁都不碰谁。
  * 擦除只擦这 2 MB，「浪费设备」不存在，书库和 NVS 一点都不动。 */
 #define VAULT_PART_OFF 0x300000     /* factory 内偏移 → 绝对地址 0x320000 */
+/* 1 = 带加密相册（副分支）；0 = 只有阅读 + 游戏（main 分支） */
+#define FEATURE_VAULT  1
+
 #define VAULT_SIZE     0x200000     /* 2 MB，压缩后够放 20 张以上 */
 #define VAULT_MAX_IMG  32           /* 条目表上限 */
 #define VAULT_KEY_MAX  12           /* 字母密钥最长 12 位 */

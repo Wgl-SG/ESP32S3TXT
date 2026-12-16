@@ -133,6 +133,7 @@ static void ui_vault_key(void);
 static void ui_vault_view(void);
 static void ui_wipe(void);
 static void ui_boot_report(void);
+static void ui_test_result(void);
 static void first_frame_show(void);
 static void reader_build(void);
 static void reader_show(void);
@@ -531,8 +532,21 @@ static void pwd_key_cb(lv_event_t *e)
             return;
         }
         if (strcmp(s_pwd, PWD_VAULT) == 0) {
+#if FEATURE_VAULT
             ui_vault_key();
             return;
+#else
+            /* main 分支：没有相册模块，只提示一句 */
+            (void)ui_vault_key;      /* 本分支用不到，避免 -Wunused-function */
+            s_pwd_n = 0;
+            if (s_pwd_dots && lv_obj_is_valid(s_pwd_dots)) {
+                lv_obj_set_style_text_color(s_pwd_dots, COL_DIM, 0);
+                lv_label_set_text(s_pwd_dots, "本版本无相册");
+                if (s_pwd_timer) lv_timer_del(s_pwd_timer);
+                s_pwd_timer = lv_timer_create(pwd_err_clear, 900, NULL);
+            }
+            return;
+#endif
         }
 
         s_pwd_n = 0;
@@ -1484,18 +1498,49 @@ static void lk_set_msg(const char *t, lv_color_t c)
     lv_label_set_text(s_lk_msg, t);
 }
 
+/* 记下“最后一次输错的密钥”：相册销毁后，只有再输入这一串才显示测试页 */
+#define NVS_KEY_BADPW "lkbad"
+
+static void wrongpw_save(const char *k)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS_UI, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_str(h, NVS_KEY_BADPW, k);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static bool wrongpw_eq(const char *k)
+{
+    nvs_handle_t h;
+    char b[VAULT_KEY_MAX + 1];
+    size_t len = sizeof(b);
+    bool hit = false;
+    if (nvs_open(NVS_NS_UI, NVS_READONLY, &h) != ESP_OK) return false;
+    if (nvs_get_str(h, NVS_KEY_BADPW, b, &len) == ESP_OK) hit = (strcmp(b, k) == 0);
+    nvs_close(h);
+    return hit;
+}
+
 /* 提交密钥：固件里没有正确答案可比，能不能解开只取决于密文本身 */
 static void vault_try(void)
 {
-    if (!vault_has_data()) {
-        lk_set_msg("相册为空（没烧 vault.bin）", COL_ERR);
-        return;
-    }
     if (s_lk_n < 4) {
         lk_set_msg("密钥至少 4 个字母", COL_DIM);
         return;
     }
     s_lk_pw[s_lk_n] = '\0';
+
+    if (!vault_has_data()) {
+        /* 相册已被擦除：只有当初输错的那串密钥能进“测试”页 */
+        bool hit = wrongpw_eq(s_lk_pw);
+        memset(s_lk_pw, 0, sizeof(s_lk_pw));
+        s_lk_n = 0;
+        lk_dots_refresh();
+        if (hit) ui_test_result();
+        else lk_set_msg("相册为空（没烧 vault.bin）", COL_ERR);
+        return;
+    }
 
     lk_set_msg("正在校验…", COL_DIM);
     lv_refr_now(NULL);                    /* PBKDF2 要跑一两百毫秒，先把这句话刷上去 */
@@ -1514,6 +1559,7 @@ static void vault_try(void)
 
     s_lk_fail++;
     if (s_lk_fail >= 2) {
+        wrongpw_save(s_lk_pw);            /* 记下这串错密钥，销毁后用它进测试页 */
         ui_wipe();                        /* 第二次错，直接进销毁流程 */
         return;
     }
@@ -1854,8 +1900,12 @@ static void ui_vault_view(void)
 
 /* ---------------- 6. 销毁流程 ---------------- */
 
-/* 不自动重启：跑到 100% 就停在这一页，等用户自己断电重开，
-   下次开机由 ui_boot_report() 出自检页 */
+/* 跑到 100% 自动重启；重启后先出 ui_boot_report() 自检页 */
+static void wipe_reboot(lv_timer_t *t)
+{
+    lv_timer_del(t);
+    esp_restart();
+}
 static void wipe_tick(lv_timer_t *t)
 {
     int p = vault_wipe_pct();
@@ -1874,8 +1924,9 @@ static void wipe_tick(lv_timer_t *t)
             lv_bar_set_value(s_wbar, 100, LV_ANIM_OFF);
             lv_label_set_text(s_wpct, "100%");
             if (s_wmsg) lv_label_set_text(s_wmsg, "加载完成");
-            vault_wipe_flag_set(true);        /* 标记已销毁，下次开机动自检 */
+            vault_wipe_flag_set(true);        /* 标记已销毁，重启后出自检页 */
             lv_timer_del(t);
+            lv_timer_create(wipe_reboot, 400, NULL);   /* 到 100% 立刻重启 */
             return;
         }
     }
@@ -1952,6 +2003,31 @@ static void ui_boot_report(void)
 
     first_frame_show();
     lv_timer_create(report_done, 2600, NULL);
+}
+
+/* ---------------- 8. 销毁后再输错密钥：测试页 ---------------- */
+
+static void test_done(lv_timer_t *t)
+{
+    lv_timer_del(t);
+    ui_goto_password();
+}
+
+static void ui_test_result(void)
+{
+    s_stage = 8;
+    lv_obj_t *s = scr_new();
+
+    lv_obj_t *t1 = mk_label(s, 0, 62, "测试", F_BIG, COL_TXT);
+    lv_obj_align(t1, LV_ALIGN_TOP_MID, 0, 62);
+
+    lv_obj_t *t2 = mk_label(s, 0, 112, "状态：成功", F_BIG, lv_color_hex(0x4cd47a));
+    lv_obj_align(t2, LV_ALIGN_TOP_MID, 0, 112);
+
+    lv_obj_t *t3 = mk_label(s, 0, 160, "相册数据已销毁", F_SMALL, COL_DIM);
+    lv_obj_align(t3, LV_ALIGN_TOP_MID, 0, 160);
+
+    lv_timer_create(test_done, 3200, NULL);
 }
 
 /* ---------------- 入口 ---------------- */
