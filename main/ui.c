@@ -1537,8 +1537,8 @@ static void vault_try(void)
         memset(s_lk_pw, 0, sizeof(s_lk_pw));
         s_lk_n = 0;
         lk_dots_refresh();
-        if (hit) ui_test_result();
-        else lk_set_msg("相册为空（没烧 vault.bin）", COL_ERR);
+        if (hit) ui_test_result();               /* 输对＝当初那串错密钥，进测试页 */
+        else lk_set_msg("密钥错误", COL_ERR);     /* 输别的：只显示错误，停在密钥页 */
         return;
     }
 
@@ -1569,7 +1569,7 @@ static void vault_try(void)
         return;
     }
     memset(tried, 0, sizeof(tried));
-    lk_set_msg("密钥错误 1/2", COL_ERR);
+    lk_set_msg("密钥错误", COL_ERR);          /* 第一次错只提示错误，不报 1/2 */
 }
 
 static void lk_key_cb(lv_event_t *e)
@@ -1607,10 +1607,7 @@ static void ui_vault_key(void)
     s_lk_msg = mk_label(s, 0, 44, "", F_SMALL, COL_DIM);
     lv_obj_align(s_lk_msg, LV_ALIGN_TOP_MID, 0, 44);
 
-    if (!vault_has_data()) {
-        lk_set_msg("相册为空（没烧 vault.bin）", COL_ERR);
-    }
-
+    /* 相册被擦除后也不再提前提示：直接让用户输，输错才显示“密钥错误” */
     s_lk_n = 0;
     lk_dots_refresh();
 
@@ -2013,27 +2010,21 @@ static void ui_boot_report(void)
 
 /* ---------------- 8. 销毁后再输错密钥：测试页 ---------------- */
 
-static void test_done(lv_timer_t *t)
-{
-    lv_timer_del(t);
-    ui_goto_password();
-}
-
 static void ui_test_result(void)
 {
     s_stage = 8;
     lv_obj_t *s = scr_new();
 
-    lv_obj_t *t1 = mk_label(s, 0, 62, "测试", F_BIG, COL_TXT);
-    lv_obj_align(t1, LV_ALIGN_TOP_MID, 0, 62);
+    lv_obj_t *t1 = mk_label(s, 0, 54, "测试", F_BIG, COL_TXT);
+    lv_obj_align(t1, LV_ALIGN_TOP_MID, 0, 54);
 
-    lv_obj_t *t2 = mk_label(s, 0, 112, "状态：成功", F_BIG, lv_color_hex(0x4cd47a));
-    lv_obj_align(t2, LV_ALIGN_TOP_MID, 0, 112);
+    lv_obj_t *t2 = mk_label(s, 0, 100, "状态：成功", F_BIG, lv_color_hex(0x4cd47a));
+    lv_obj_align(t2, LV_ALIGN_TOP_MID, 0, 100);
 
-    lv_obj_t *t3 = mk_label(s, 0, 160, "相册数据已销毁", F_SMALL, COL_DIM);
-    lv_obj_align(t3, LV_ALIGN_TOP_MID, 0, 160);
-
-    lv_timer_create(test_done, 3200, NULL);
+    /* 不自动返回：等用户点「返回」 */
+    lv_obj_t *b = mk_btn(s, 0, 0, 120, 34, "返回", F_BIG, cb_vback, NULL);
+    lv_obj_align(b, LV_ALIGN_TOP_MID, 0, 158);
+    btn_style(b, COL_ACC);
 }
 
 /* ---------------- 入口 ---------------- */
