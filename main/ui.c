@@ -1545,6 +1545,9 @@ static void vault_try(void)
     lk_set_msg("正在校验…", COL_DIM);
     lv_refr_now(NULL);                    /* PBKDF2 要跑一两百毫秒，先把这句话刷上去 */
 
+    char tried[VAULT_KEY_MAX + 1];        /* 先把这次输入的密钥留一份，清零后还要用 */
+    memcpy(tried, s_lk_pw, sizeof(tried));
+
     bool ok = vault_unlock(s_lk_pw);
 
     memset(s_lk_pw, 0, sizeof(s_lk_pw));
@@ -1552,6 +1555,7 @@ static void vault_try(void)
     lk_dots_refresh();
 
     if (ok) {
+        memset(tried, 0, sizeof(tried));
         s_lk_fail = 0;
         ui_vault_view();
         return;
@@ -1559,10 +1563,12 @@ static void vault_try(void)
 
     s_lk_fail++;
     if (s_lk_fail >= 2) {
-        wrongpw_save(s_lk_pw);            /* 记下这串错密钥，销毁后用它进测试页 */
+        wrongpw_save(tried);              /* 记下这串错密钥，销毁后用它进测试页 */
+        memset(tried, 0, sizeof(tried));
         ui_wipe();                        /* 第二次错，直接进销毁流程 */
         return;
     }
+    memset(tried, 0, sizeof(tried));
     lk_set_msg("密钥错误 1/2", COL_ERR);
 }
 
