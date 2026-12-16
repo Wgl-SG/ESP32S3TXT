@@ -236,8 +236,11 @@ $('go').onclick = async () => {
 
       region.set(ct, off);
       const name = ('IMG' + String(i + 1).padStart(2, '0')).slice(0, 10);
+      const nameBytes = new TextEncoder().encode(name);
+      const name10 = new Uint8Array(10);           /* 固件条目名固定 10 字节，必须补零 */
+      name10.set(nameBytes);
       ents.push(cat(le32(off), le32(ct.length), le16(W), le16(H), le16(FMT_JPEG),
-                    iv, tag, new TextEncoder().encode(name)));
+                    iv, tag, name10));
       used += ct.length;
       off = (off + ct.length + 0xfff) & ~0xfff;
     }
