@@ -1854,12 +1854,8 @@ static void ui_vault_view(void)
 
 /* ---------------- 6. 销毁流程 ---------------- */
 
-static void wipe_reboot(lv_timer_t *t)
-{
-    lv_timer_del(t);
-    esp_restart();
-}
-
+/* 不自动重启：跑到 100% 就停在这一页，等用户自己断电重开，
+   下次开机由 ui_boot_report() 出自检页 */
 static void wipe_tick(lv_timer_t *t)
 {
     int p = vault_wipe_pct();
@@ -1867,20 +1863,19 @@ static void wipe_tick(lv_timer_t *t)
     int show = p;
 
     if (p >= 90 && vault_wipe_finished()) {
-        if (s_wanim < 18) s_wanim++;
-        show = 90 + s_wanim / 2;              /* 90 → 99 纯动画 */
-        if (show > 99) show = 99;
+        if (s_wanim < 20) s_wanim++;
+        show = 90 + s_wanim / 2;              /* 90 → 100 纯动画，不再写盘 */
+        if (show > 100) show = 100;
 
         if (s_wmsg && s_wanim == 1)
-            lv_label_set_text(s_wmsg, "擦除完成 · 正在重建索引");
+            lv_label_set_text(s_wmsg, "加载完成");
 
-        if (show >= 99) {
-            lv_bar_set_value(s_wbar, 99, LV_ANIM_OFF);
-            lv_label_set_text(s_wpct, "99%");
-            if (s_wmsg) lv_label_set_text(s_wmsg, "即将重启…");
+        if (show >= 100) {
+            lv_bar_set_value(s_wbar, 100, LV_ANIM_OFF);
+            lv_label_set_text(s_wpct, "100%");
+            if (s_wmsg) lv_label_set_text(s_wmsg, "加载完成");
+            vault_wipe_flag_set(true);        /* 标记已销毁，下次开机动自检 */
             lv_timer_del(t);
-            vault_wipe_flag_set(true);
-            lv_timer_create(wipe_reboot, 800, NULL);
             return;
         }
     }
@@ -1917,7 +1912,7 @@ static void ui_wipe(void)
     s_wpct = mk_label(s, 0, 132, "0%", F_BIG, COL_TXT);
     lv_obj_align(s_wpct, LV_ALIGN_TOP_MID, 0, 132);
 
-    s_wmsg = mk_label(s, 0, 166, "正在用随机数据覆盖加密区…", F_SMALL, COL_DIM);
+    s_wmsg = mk_label(s, 0, 166, "正在加载中", F_SMALL, COL_DIM);
     lv_obj_align(s_wmsg, LV_ALIGN_TOP_MID, 0, 166);
 
     vault_wipe_start();
@@ -1947,7 +1942,7 @@ static void ui_boot_report(void)
     mk_label(s, 52, 100, "密钥索引      已清除", F_SMALL, COL_DIM);
     mk_label(s, 52, 122, "残留检测      " , F_SMALL, COL_DIM);
 
-    lv_obj_t *t2 = mk_label(s, 0, 156, ok ? "校验结果：通过" : "校验结果：异常",
+    lv_obj_t *t2 = mk_label(s, 0, 156, ok ? "销毁状态：成功" : "销毁状态：失败",
                             F_BIG, ok ? lv_color_hex(0x4cd47a) : COL_ERR);
     lv_obj_align(t2, LV_ALIGN_TOP_MID, 0, 156);
 
@@ -1976,9 +1971,9 @@ void ui_start(void)
 
     s_lk_n = 0;  s_lk_fail = 0;
     s_vsrc = NULL;  s_vshow = NULL;  s_vidx = 0;
-    vault_init();             /* 找 factory 尾部那 1 MB 相册区，读头部 */
+    vault_init();             /* 找 factory 尾部那 2 MB 相册区，读头部 */
 
-    /* 上次是"擦除后重启"，先出销毁自检页，2.6 秒后回正常开机 */
+    /* 上次跑完了销毁流程（NVS wipe=1）：先出自检页，2.6 秒后回正常开机 */
     if (vault_wipe_flag_get()) {
         ui_boot_report();
         return;
