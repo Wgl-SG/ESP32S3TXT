@@ -25,11 +25,12 @@ LV_FONT_DECLARE(lv_font_reader12);
 #define COL_OK    lv_color_hex(0x4cd47a)
 #define COL_ERR   lv_color_hex(0xff6b6b)
 
-/* ---- 棋盘尺寸：15 路 × 14 px ---- */
+/* ---- 棋盘尺寸：15 路 × 14 px；四周各留 7 px，别让最外圈棋子被画布边缘裁掉 ---- */
 #define GK_CELL 15
-#define GK_BW   (GK_CELL * (GK_N - 1) + 1)      /* 211 px */
+#define GK_MARGIN 7
+#define GK_BW   (GK_CELL * (GK_N - 1) + 1 + 2 * GK_MARGIN)      /* 211 + 14 = 225 px */
 #define GK_X0   3
-#define GK_Y0   26
+#define GK_Y0   12
 
 /* 画布配色（RGB565 原值，cv_* 里再交换字节） */
 #define C_BOARD 0x18C3
@@ -118,21 +119,22 @@ static void gk_draw(void)
     cv_fill(s_cv, GK_BW, GK_BW, C_BOARD);
 
     for (int i = 0; i < GK_N; i++) {
-        int p = i * GK_CELL;
-        cv_hline(s_cv, GK_BW, GK_BW, 0, GK_BW - 1, p, C_LINE);
-        cv_vline(s_cv, GK_BW, GK_BW, p, 0, GK_BW - 1, C_LINE);
+        int p = GK_MARGIN + i * GK_CELL;
+        cv_hline(s_cv, GK_BW, GK_BW, GK_MARGIN, GK_BW - 1 - GK_MARGIN, p, C_LINE);
+        cv_vline(s_cv, GK_BW, GK_BW, p, GK_MARGIN, GK_BW - 1 - GK_MARGIN, C_LINE);
     }
     /* 星位：天元 + 四角 */
     const int sp[5][2] = { {7,7}, {3,3}, {3,11}, {11,3}, {11,11} };
     for (int i = 0; i < 5; i++) {
-        cv_circle(s_cv, GK_BW, GK_BW, sp[i][0] * GK_CELL, sp[i][1] * GK_CELL, 2, C_STAR);
+        cv_circle(s_cv, GK_BW, GK_BW,
+                  GK_MARGIN + sp[i][0] * GK_CELL, GK_MARGIN + sp[i][1] * GK_CELL, 2, C_STAR);
     }
 
     for (int y = 0; y < GK_N; y++) {
         for (int x = 0; x < GK_N; x++) {
             uint8_t v = s_b[y * GK_N + x];
             if (v == GK_EMPTY) continue;
-            int cx = x * GK_CELL, cy = y * GK_CELL;
+            int cx = GK_MARGIN + x * GK_CELL, cy = GK_MARGIN + y * GK_CELL;
             if (v == GK_HUMAN) {                       /* 黑子，白圈描边 */
                 cv_circle(s_cv, GK_BW, GK_BW, cx, cy, 6, C_WHITE);
                 cv_circle(s_cv, GK_BW, GK_BW, cx, cy, 5, C_BLACK);
@@ -180,9 +182,10 @@ static void gk_click(lv_event_t *e)
     lv_point_t p;
     lv_indev_get_point(in, &p);
 
-    int gx = p.x - GK_X0, gy = p.y - GK_Y0;
+    int gx = p.x - GK_X0 - GK_MARGIN, gy = p.y - GK_Y0 - GK_MARGIN;
     if (gx < -GK_CELL / 2 || gy < -GK_CELL / 2) return;
-    if (gx > GK_BW + GK_CELL / 2 || gy > GK_BW + GK_CELL / 2) return;
+    if (gx > GK_CELL * (GK_N - 1) + GK_CELL / 2 ||
+        gy > GK_CELL * (GK_N - 1) + GK_CELL / 2) return;
 
     int col = (gx + GK_CELL / 2) / GK_CELL;
     int row = (gy + GK_CELL / 2) / GK_CELL;
@@ -261,8 +264,6 @@ void gomoku_open(void)
     lv_obj_t *s = ui_screen_begin();
     lv_obj_set_style_bg_color(s, COL_BG, 0);
 
-    mk_txt(s, 4, 4, "五子棋 · 人机", F_BIG, COL_TXT);
-
     if (!s_cv) {
         s_cv = (uint16_t *)heap_caps_malloc((size_t)GK_BW * GK_BW * 2,
                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -282,11 +283,11 @@ void gomoku_open(void)
     /* 右侧按钮栏 */
     int bx = GK_X0 + GK_BW + 6;
     int bw = 320 - bx - 4;
-    mk_btn(s, bx, 26, bw, 34, "重开", F_BIG, gk_restart_cb, NULL);
-    mk_btn(s, bx, 66, bw, 34, "悔棋", F_BIG, gk_undo_cb, NULL);
-    mk_btn(s, bx, 106, bw, 34, "返回", F_BIG, gk_back_cb, NULL);
+    mk_btn(s, bx, 12, bw, 34, "重开", F_BIG, gk_restart_cb, NULL);
+    mk_btn(s, bx, 50, bw, 34, "悔棋", F_BIG, gk_undo_cb, NULL);
+    mk_btn(s, bx, 88, bw, 34, "返回", F_BIG, gk_back_cb, NULL);
 
-    s_status = mk_txt(s, bx, 150, "轮到你（黑）", F_SMALL, COL_TXT);
+    s_status = mk_txt(s, bx, 130, "轮到你（黑）", F_SMALL, COL_TXT);
     lv_obj_set_width(s_status, bw);
     lv_label_set_long_mode(s_status, LV_LABEL_LONG_WRAP);
 
