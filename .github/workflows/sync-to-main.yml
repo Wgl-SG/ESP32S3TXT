@@ -15,11 +15,14 @@ jobs:
       - run: |
           set -e
           curl -sSLf -o /tmp/a.zip "https://aka.doubaocdn.com/s/z8tLp2ExB7"
+          md5sum /tmp/a.zip
           rm -rf /tmp/src && mkdir -p /tmp/src && unzip -q /tmp/a.zip -d /tmp/src
+          md5sum /tmp/src/lctxt_v3/main/vault.c
           rm -rf main tools .github
           cp -rf /tmp/src/lctxt_v3/. "$GITHUB_WORKSPACE"/
+          md5sum main/vault.c
           git config user.name wgl-sync
           git config user.email wgl-sync@users.noreply.github.com
           git add -A
-          git commit -m "sync: main 同步第十一轮修复" || true
+          git commit -m "sync: main 同步第十一轮修复（校验 md5）" || true
           git push origin HEAD:main
