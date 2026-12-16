@@ -1619,7 +1619,8 @@ static void vault_render(void)
                 uint32_t g = ((a >> 5 & 0x3Fu) + (b >> 5 & 0x3Fu) +
                               (c >> 5 & 0x3Fu) + (e >> 5 & 0x3Fu)) >> 2;
                 uint32_t b2 = ((a & 0x1Fu) + (b & 0x1Fu) + (c & 0x1Fu) + (e & 0x1Fu)) >> 2;
-                d[x] = (uint16_t)((r << 11) | (g << 5) | b2);
+                uint16_t v = (uint16_t)((r << 11) | (g << 5) | b2);
+                d[x] = (uint16_t)((v >> 8) | (v << 8));   /* LV_COLOR_16_SWAP=y：高字节在前 */
             }
         }
     } else {
@@ -1632,7 +1633,8 @@ static void vault_render(void)
             for (int x = 0; x < VW; x++) {
                 int sx = s_vox + (int)((int64_t)x * vw / VW);
                 if (sx >= s_vw) sx = s_vw - 1;
-                d[x] = row[sx];
+                uint16_t v = row[sx];
+                d[x] = (uint16_t)((v >> 8) | (v << 8));   /* 同上，输出高字节在前 */
             }
         }
     }

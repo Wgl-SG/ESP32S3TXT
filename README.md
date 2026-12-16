@@ -238,7 +238,7 @@ tools/
 
 「密码对不对」不是拿存下的值去比，而是**密文本身能不能被这串密钥解开**。换密钥 = 重新打包重烧，固件不动。
 
-AES 走 ESP32-S3 硬件，`esp_aes_crypt_cbc`；硬件 DMA 对 PSRAM 要走 bounce buffer，所以 `crypto_aes256_cbc_decrypt()` 用两块 8 KB 内部 RAM 中转按块解，IV 由驱动自己往后滚。JPEG 解码用 espressif 官方 `esp_jpeg`（tjpgd，软件解码，`CONFIG_JD_FORMAT_RGB888` 保证输出小端 RGB565）。
+AES 走 ESP32-S3 硬件，`esp_aes_crypt_cbc`；硬件 DMA 对 PSRAM 要走 bounce buffer，所以 `crypto_aes256_cbc_decrypt()` 用两块 8 KB 内部 RAM 中转按块解，IV 由驱动自己往后滚。JPEG 解码用 espressif 官方 `esp_jpeg`（S3 上走 ROM 里的 tjpgd，软件解码）。本工程 `LV_COLOR_16_SWAP=y`，LVGL 要求图像数据**高字节在前**（rrrrrggg, gggbbbbb），所以解码出来是原生 RGB565 数值、画到显示缓冲时再按高字节在前落盘，和 `gen_logo.py` 的 LOGO 数据保持一致。
 
 ### 9.5 看图操作
 
@@ -286,5 +286,6 @@ python3 tools/vault_pack.py -k HELLO -q 82 -o vault.bin 图1.jpg 图2.png ...
   - Python 出的 20 张镜像：**20/20 验签通过、解密后与打包前 JPEG 逐字节一致、全部解出 640×480**；换 `HELL0` → 0/20 通过。
   - WebCrypto 出的镜像（含 PKCS#7 尾部填充）：2/2 通过，且尾部填充不影响 JPEG 解码（tjpgd 读到 EOI 就停）。
 - **解码器本身**：主机用同一份 tjpgd 解 20 张样本，全部 `OK 640×480`，字节数 614,400，非零像素比例与留黑边比例吻合（竖图 50%、满幅 100%）。
+- **字节序**：`LV_COLOR_16_SWAP=y`，显示缓冲按高字节在前写出，与 `gen_logo.py` 生成的 LOGO（同样注释「高字节在前」）一致；这一点只能实机看颜色确认，若相册照片整体偏蓝/偏红，说明反了，改 `main/ui.c` 里两处 `(v >> 8) | (v << 8)` 即可。
 - **2048**：主机单测 7 组用例全绿（不连环合并、2,2,2,2→4,4、右移对称、列向合并、满盘判死、3000 步随机走子、达成 2048）。
 - **编译**：`-Werror=all` 下 0 warning。
