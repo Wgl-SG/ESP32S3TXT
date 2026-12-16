@@ -11,7 +11,8 @@ idf_component_register(
         "vault.c"
         "crypto.c"
         "game.c"
-        "game_logic.c"
+        "gomoku.c"
+        "plane.c"
         "logo.c"
         "font16.c"
         "font12.c"
@@ -26,4 +27,6 @@ idf_component_register(
         esp_lcd_touch_ft5x06
         lvgl
         mbedtls
+        esp_jpeg
+        esp_partition
 )
