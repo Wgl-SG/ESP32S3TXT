@@ -8,6 +8,10 @@ idf_component_register(
         "bookmark.c"
         "reader.c"
         "ui.c"
+        "vault.c"
+        "crypto.c"
+        "game.c"
+        "game_logic.c"
         "logo.c"
         "font16.c"
         "font12.c"
@@ -21,4 +25,5 @@ idf_component_register(
         esp_lvgl_port
         esp_lcd_touch_ft5x06
         lvgl
+        mbedtls
 )

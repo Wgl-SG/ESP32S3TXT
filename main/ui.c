@@ -16,6 +16,8 @@
 #include "storage.h"
 #include "bookmark.h"
 #include "reader.h"
+#include "vault.h"
+#include "game.h"
 #include "lvgl.h"
 #include "esp_lvgl_port.h"
 
@@ -27,6 +29,7 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
+#include "esp_system.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 
@@ -73,7 +76,18 @@ static bool      s_full;
 static lv_obj_t *s_tip;          /* 全屏提示条：定时器要删它，必须能被清屏同步作废 */
 static lv_obj_t *s_modal;
 static lv_timer_t *s_pwd_timer;   /* 密码错误提示的定时器，清屏时要一起作废 */
-static int      s_stage;      /* 0=LOGO 1=密码 2=文件 3=阅读 */
+static int      s_stage;      /* 0=LOGO 1=密码 2=文件 3=阅读 4=字母密钥 5=相册 6=擦除 7=自检 */
+
+/* ---- 加密相册 / 小游戏入口 ---- */
+static int        s_vidx;
+static uint8_t   *s_vbuf;                 /* 当前这一张解密后的 RGB565，PSRAM */
+static lv_img_dsc_t s_vdsc;               /* 必须常驻，lv_img 只存指针 */
+static lv_obj_t  *s_vimg, *s_vcnt, *s_vmsg;
+static int        s_lk_n, s_lk_fail;
+static char       s_lk_pw[VAULT_KEY_MAX + 1];
+static lv_obj_t  *s_lk_dots, *s_lk_msg;
+static int        s_wanim;
+static lv_obj_t  *s_wbar, *s_wpct, *s_wmsg;
 
 /* ---- 屏幕亮度：10~100，存 NVS，开机还原 ---- */
 #define BR_MIN      10            /* 下限 10%：调到 0 会黑屏看不到界面，等于把自己锁在外面 */
@@ -106,6 +120,11 @@ static lv_timer_t *s_sc_timer;
 
 static void ui_password(void);
 static void ui_files(void);
+static void ui_vault_key(void);
+static void ui_vault_view(void);
+static void ui_wipe(void);
+static void ui_boot_report(void);
+static void first_frame_show(void);
 static void reader_build(void);
 static void reader_show(void);
 static void hdr_refresh(void);
@@ -130,6 +149,11 @@ static lv_obj_t *scr_new(void)
     s_modal = NULL;    s_mode_lbl = NULL; s_pwd_dots = NULL;
     s_num_lbl = NULL;  s_br_lbl = NULL;  s_br_slider = NULL;
     s_tip = NULL;
+    s_vimg = NULL;     s_vcnt = NULL;    s_vmsg = NULL;
+    s_lk_dots = NULL;  s_lk_msg = NULL;
+    s_wbar = NULL;     s_wpct = NULL;    s_wmsg = NULL;
+    if (s_vbuf) { vault_free(s_vbuf); s_vbuf = NULL; }   /* 换屏就把明文图清掉 */
+    memset(&s_vdsc, 0, sizeof(s_vdsc));
     if (s_pwd_timer) { lv_timer_del(s_pwd_timer); s_pwd_timer = NULL; }
     lv_obj_set_style_bg_color(s, COL_BG, 0);
     lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
@@ -407,6 +431,15 @@ static void wait_flush_done(uint32_t timeout_ms)
     }
 }
 
+/* 第一帧完整刷进 GRAM 之后再开显示、点背光：LOGO 页和擦除自检页都走这里 */
+static void first_frame_show(void)
+{
+    lv_refr_now(NULL);
+    wait_flush_done(60);
+    bsp_lcd_display_on();
+    bsp_backlight_set(s_bright);          /* 用上次存的亮度，没有就是 100% */
+}
+
 static void ui_splash(void)
 {
     lv_obj_t *s = scr_new();
@@ -429,10 +462,7 @@ static void ui_splash(void)
      * 确认最后一笔 SPI 传输落地，再打开显示、点亮背光。
      * 这样上电后屏幕第一次亮起来看到的一定是这张 LOGO 页，
      * 不会先闪一屏未初始化的乱码。 */
-    lv_refr_now(NULL);
-    wait_flush_done(60);
-    bsp_lcd_display_on();
-    bsp_backlight_set(s_bright);          /* 用上次存的亮度，没有就是 100% */
+    first_frame_show();
     xTaskCreatePinnedToCore(load_task, "load", 8192, NULL, 4, NULL, 1);
 }
 
@@ -478,10 +508,21 @@ static void pwd_key_cb(lv_event_t *e)
     }
     if (s_pwd_n == PWD_LEN) {
         s_pwd[PWD_LEN] = '\0';
-        if (strcmp(s_pwd, PWD_TEXT) == 0) {
+
+        /* 一组密码一个去处：阅读 / 小游戏 / 加密相册 */
+        if (strcmp(s_pwd, PWD_READER) == 0) {
             ui_files();
             return;
         }
+        if (strcmp(s_pwd, PWD_GAME) == 0) {
+            game_open();
+            return;
+        }
+        if (strcmp(s_pwd, PWD_VAULT) == 0) {
+            ui_vault_key();
+            return;
+        }
+
         s_pwd_n = 0;
         if (s_pwd_dots && lv_obj_is_valid(s_pwd_dots)) {
             /* 用同一行显示错误，不和密码圆点叠字 */
@@ -1411,7 +1452,307 @@ static void reader_build(void)
     reader_show();
 }
 
+/* ---------------- 4. 加密相册：字母密钥 ---------------- */
+
+static void lk_dots_refresh(void)
+{
+    char b[VAULT_KEY_MAX * 2 + 1];
+    for (int i = 0; i < VAULT_KEY_MAX; i++) {
+        b[i * 2]     = (i < s_lk_n) ? '*' : '_';
+        b[i * 2 + 1] = ' ';
+    }
+    b[VAULT_KEY_MAX * 2] = '\0';
+    if (s_lk_dots) lv_label_set_text(s_lk_dots, b);
+}
+
+static void lk_set_msg(const char *t, lv_color_t c)
+{
+    if (!s_lk_msg) return;
+    lv_obj_set_style_text_color(s_lk_msg, c, 0);
+    lv_label_set_text(s_lk_msg, t);
+}
+
+/* 提交密钥：固件里没有正确答案可比，能不能解开只取决于密文本身 */
+static void vault_try(void)
+{
+    if (!vault_has_data()) {
+        lk_set_msg("相册为空（没烧 vault.bin）", COL_ERR);
+        return;
+    }
+    if (s_lk_n < 4) {
+        lk_set_msg("密钥至少 4 个字母", COL_DIM);
+        return;
+    }
+    s_lk_pw[s_lk_n] = '\0';
+
+    lk_set_msg("正在校验…", COL_DIM);
+    lv_refr_now(NULL);                    /* PBKDF2 要跑一两百毫秒，先把这句话刷上去 */
+
+    bool ok = vault_unlock(s_lk_pw);
+
+    memset(s_lk_pw, 0, sizeof(s_lk_pw));
+    s_lk_n = 0;
+    lk_dots_refresh();
+
+    if (ok) {
+        s_lk_fail = 0;
+        ui_vault_view();
+        return;
+    }
+
+    s_lk_fail++;
+    if (s_lk_fail >= 2) {
+        ui_wipe();                        /* 第二次错，直接进销毁流程 */
+        return;
+    }
+    lk_set_msg("密钥错误 1/2", COL_ERR);
+}
+
+static void lk_key_cb(lv_event_t *e)
+{
+    int k = (int)(intptr_t)lv_event_get_user_data(e);
+
+    if (k == 26) {                        /* 删除 */
+        if (s_lk_n > 0) s_lk_n--;
+        lk_dots_refresh();
+        lk_set_msg("", COL_DIM);
+        return;
+    }
+    if (k == 27) {                        /* 确认 */
+        vault_try();
+        return;
+    }
+    if (s_lk_n < VAULT_KEY_MAX) {
+        s_lk_pw[s_lk_n++] = (char)('A' + k);
+        lk_dots_refresh();
+        lk_set_msg("", COL_DIM);
+    }
+}
+
+static void ui_vault_key(void)
+{
+    s_stage = 4;
+    lv_obj_t *s = scr_new();
+
+    lv_obj_t *t = mk_label(s, 0, 2, "加密相册 · 字母密钥", F_SMALL, COL_DIM);
+    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 2);
+
+    s_lk_dots = mk_label(s, 0, 20, "", F_BIG, COL_ACC);
+    lv_obj_align(s_lk_dots, LV_ALIGN_TOP_MID, 0, 20);
+
+    s_lk_msg = mk_label(s, 0, 44, "", F_SMALL, COL_DIM);
+    lv_obj_align(s_lk_msg, LV_ALIGN_TOP_MID, 0, 44);
+
+    if (!vault_has_data()) {
+        lk_set_msg("相册为空（没烧 vault.bin）", COL_ERR);
+    }
+
+    s_lk_n = 0;
+    lk_dots_refresh();
+
+    for (int i = 0; i < 26; i++) {
+        int r = i / 7, c = i % 7;
+        char txt[2] = { (char)('A' + i), '\0' };
+        mk_btn(s, 7 + c * 44, 60 + r * 33, 42, 30, txt, F_BIG,
+               lk_key_cb, (void *)(intptr_t)i);
+    }
+    /* 最后一行：V W X Y Z 删除 确认 */
+    mk_btn(s, 7 + 5 * 44, 60 + 3 * 33, 42, 30, "删除", F_SMALL, lk_key_cb, (void *)(intptr_t)26);
+
+    lv_obj_t *okb = mk_btn(s, 7 + 6 * 44, 60 + 3 * 33, 42, 30, "确认", F_SMALL, lk_key_cb, (void *)(intptr_t)27);
+    lv_obj_set_style_bg_color(okb, COL_ACC, 0);
+}
+
+/* ---------------- 5. 加密相册：看图 ---------------- */
+
+static void vault_show(int i)
+{
+    int n = vault_count();
+    if (n <= 0 || !s_vimg) return;
+
+    if (i < 0) i = 0;
+    if (i >= n) i = n - 1;
+    s_vidx = i;
+
+    if (s_vbuf) { vault_free(s_vbuf); s_vbuf = NULL; }
+    lv_img_set_src(s_vimg, NULL);
+
+    if (s_vmsg) {
+        lv_obj_clear_flag(s_vmsg, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(s_vmsg, "解密中…");
+    }
+    lv_refr_now(NULL);
+
+    int w = 0, h = 0;
+    s_vbuf = vault_image(i, &w, &h);
+    if (!s_vbuf) {
+        if (s_vmsg) lv_label_set_text(s_vmsg, "这张解不开");
+        return;
+    }
+    if (s_vmsg) lv_obj_add_flag(s_vmsg, LV_OBJ_FLAG_HIDDEN);
+
+    s_vdsc.header.always_zero = 0;
+    s_vdsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+    s_vdsc.header.w = (uint32_t)w;
+    s_vdsc.header.h = (uint32_t)h;
+    s_vdsc.data_size = (uint32_t)w * (uint32_t)h * 2;
+    s_vdsc.data = s_vbuf;
+    lv_img_set_src(s_vimg, &s_vdsc);
+
+    if (s_vcnt) {
+        char b[32];
+        snprintf(b, sizeof(b), "%d/%d", i + 1, n);
+        lv_label_set_text(s_vcnt, b);
+    }
+}
+
+static void cb_vprev(lv_event_t *e) { (void)e; vault_show(s_vidx - 1); }
+static void cb_vnext(lv_event_t *e) { (void)e; vault_show(s_vidx + 1); }
+static void cb_vback(lv_event_t *e) { (void)e; ui_goto_password(); }
+
+static void ui_vault_view(void)
+{
+    s_stage = 5;
+    lv_obj_t *s = scr_new();
+
+    s_vimg = lv_img_create(s);
+    lv_obj_set_pos(s_vimg, 0, 0);
+
+    s_vmsg = mk_label(s, 0, 104, "解密中…", F_BIG, COL_TXT);
+    lv_obj_align(s_vmsg, LV_ALIGN_TOP_MID, 0, 104);
+
+    s_vcnt = mk_label(s, 6, 6, "", F_SMALL, lv_color_hex(0xffffff));
+    lv_obj_set_style_bg_color(s_vcnt, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(s_vcnt, LV_OPA_70, 0);
+    lv_obj_set_style_pad_all(s_vcnt, 3, 0);
+    lv_obj_set_style_radius(s_vcnt, 4, 0);
+
+    lv_obj_t *bar = lv_obj_create(s);
+    lv_obj_set_pos(bar, 0, 214);
+    lv_obj_set_size(bar, BSP_LCD_H_RES, 26);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_70, 0);
+    lv_obj_set_style_border_width(bar, 0, 0);
+    lv_obj_set_style_radius(bar, 0, 0);
+    lv_obj_set_style_pad_all(bar, 0, 0);
+    lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+
+    mk_btn(bar, 4, 2, 96, 22, "上一张", F_SMALL, cb_vprev, NULL);
+    mk_btn(bar, 112, 2, 96, 22, "返回", F_SMALL, cb_vback, NULL);
+    mk_btn(bar, 220, 2, 96, 22, "下一张", F_SMALL, cb_vnext, NULL);
+
+    vault_show(0);
+}
+
+/* ---------------- 6. 销毁流程 ---------------- */
+
+static void wipe_reboot(lv_timer_t *t)
+{
+    lv_timer_del(t);
+    esp_restart();
+}
+
+static void wipe_tick(lv_timer_t *t)
+{
+    int p = vault_wipe_pct();
+    if (p < 0) p = 0;
+    int show = p;
+
+    if (p >= 90 && vault_wipe_finished()) {
+        if (s_wanim < 18) s_wanim++;
+        show = 90 + s_wanim / 2;              /* 90 → 99 纯动画 */
+        if (show > 99) show = 99;
+
+        if (s_wmsg && s_wanim == 1)
+            lv_label_set_text(s_wmsg, "擦除完成 · 正在重建索引");
+
+        if (show >= 99) {
+            lv_bar_set_value(s_wbar, 99, LV_ANIM_OFF);
+            lv_label_set_text(s_wpct, "99%");
+            if (s_wmsg) lv_label_set_text(s_wmsg, "即将重启…");
+            lv_timer_del(t);
+            vault_wipe_flag_set(true);
+            lv_timer_create(wipe_reboot, 800, NULL);
+            return;
+        }
+    }
+
+    lv_bar_set_value(s_wbar, show, LV_ANIM_OFF);
+    char b[16];
+    snprintf(b, sizeof(b), "%d%%", show);
+    lv_label_set_text(s_wpct, b);
+}
+
+static void ui_wipe(void)
+{
+    s_stage = 6;
+    lv_obj_t *s = scr_new();
+    s_wanim = 0;
+
+    lv_obj_t *t1 = mk_label(s, 0, 40, "安全擦除", F_BIG, COL_ERR);
+    lv_obj_align(t1, LV_ALIGN_TOP_MID, 0, 40);
+
+    lv_obj_t *t2 = mk_label(s, 0, 72, "两次密钥错误 · 已启动销毁", F_SMALL, COL_DIM);
+    lv_obj_align(t2, LV_ALIGN_TOP_MID, 0, 72);
+
+    s_wbar = lv_bar_create(s);
+    lv_obj_set_pos(s_wbar, 30, 110);
+    lv_obj_set_size(s_wbar, 260, 16);
+    lv_bar_set_range(s_wbar, 0, 100);
+    lv_bar_set_value(s_wbar, 0, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(s_wbar, lv_color_hex(0x2b2b2b), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_wbar, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_wbar, 8, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_wbar, COL_ERR, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(s_wbar, 8, LV_PART_INDICATOR);
+
+    s_wpct = mk_label(s, 0, 132, "0%", F_BIG, COL_TXT);
+    lv_obj_align(s_wpct, LV_ALIGN_TOP_MID, 0, 132);
+
+    s_wmsg = mk_label(s, 0, 166, "正在用随机数据覆盖加密区…", F_SMALL, COL_DIM);
+    lv_obj_align(s_wmsg, LV_ALIGN_TOP_MID, 0, 166);
+
+    vault_wipe_start();
+    lv_timer_create(wipe_tick, 90, NULL);
+}
+
+/* ---------------- 7. 重启后的销毁自检 ---------------- */
+
+static void report_done(lv_timer_t *t)
+{
+    lv_timer_del(t);
+    vault_wipe_flag_set(false);
+    ui_splash();
+}
+
+static void ui_boot_report(void)
+{
+    s_stage = 7;
+    lv_obj_t *s = scr_new();
+
+    bool ok = vault_check_wiped();
+
+    lv_obj_t *t1 = mk_label(s, 0, 34, "数据销毁 自检", F_BIG, COL_TXT);
+    lv_obj_align(t1, LV_ALIGN_TOP_MID, 0, 34);
+
+    mk_label(s, 52, 78,  "加密分区      已擦除", F_SMALL, COL_DIM);
+    mk_label(s, 52, 100, "密钥索引      已清除", F_SMALL, COL_DIM);
+    mk_label(s, 52, 122, "残留检测      " , F_SMALL, COL_DIM);
+
+    lv_obj_t *t2 = mk_label(s, 0, 156, ok ? "校验结果：通过" : "校验结果：异常",
+                            F_BIG, ok ? lv_color_hex(0x4cd47a) : COL_ERR);
+    lv_obj_align(t2, LV_ALIGN_TOP_MID, 0, 156);
+
+    lv_obj_t *t3 = mk_label(s, 0, 196, ok ? "已无可用数据" : "仍有残留，请重新擦除",
+                            F_SMALL, COL_DIM);
+    lv_obj_align(t3, LV_ALIGN_TOP_MID, 0, 196);
+
+    first_frame_show();
+    lv_timer_create(report_done, 2600, NULL);
+}
+
 /* ---------------- 入口 ---------------- */
+
 
 void ui_start(void)
 {
@@ -1424,5 +1765,28 @@ void ui_start(void)
     s_view = NULL;
     s_sc_lines = 0;
     bright_load();            /* 先读出上次的亮度，LOGO 页点亮背光时直接用 */
+
+    s_lk_n = 0;  s_lk_fail = 0;
+    s_vbuf = NULL;  s_vidx = 0;
+    vault_init();             /* 找 factory 尾部那 1 MB 相册区，读头部 */
+
+    /* 上次是"擦除后重启"，先出销毁自检页，2.6 秒后回正常开机 */
+    if (vault_wipe_flag_get()) {
+        ui_boot_report();
+        return;
+    }
+
     ui_splash();
+}
+
+/* 别的模块（游戏、相册）要清屏重建时走这里，保证野指针一起作废 */
+lv_obj_t *ui_screen_begin(void)
+{
+    return scr_new();
+}
+
+/* 游戏 / 相册退出回密码页，换一组密码就能进别的功能 */
+void ui_goto_password(void)
+{
+    ui_password();
 }

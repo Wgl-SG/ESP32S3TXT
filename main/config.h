@@ -8,11 +8,20 @@
 /* ================= 固件信息 ================= */
 #define FW_NAME        "LCTXT-Reader"
 #define FW_VERSION     "1.0"
-#define BUILD_TAG      "V1.0-20261215"
+#define BUILD_TAG      "V1.0-20261216"
 
-/* ================= 解锁密码（6 位数字） ================= */
-#define PWD_TEXT       "201306"
+/* ================= 解锁密码（6 位数字，输入哪组进哪个功能） ================= */
 #define PWD_LEN        6
+#define PWD_READER     "201306"     /* 阅读器 */
+#define PWD_GAME       "888888"     /* 2048 小游戏 */
+#define PWD_VAULT      "999999"     /* 加密相册（还要再输字母密钥） */
+
+/* ================= 加密相册区（factory 分区尾部的 1 MB） =================
+ * app 镜像约 1.97 MB，factory 分区有 5 MB，从分区内偏移 3 MB 起留 1 MB 给相册。
+ * 单独占一段裸 flash，擦除时整段抹掉，不碰 littlefs 里的书库。 */
+#define VAULT_PART_OFF 0x300000     /* factory 内偏移 → 绝对地址 0x320000 */
+#define VAULT_SIZE     0x100000     /* 1 MB，可放 6 张 320×240 */
+#define VAULT_KEY_MAX  12           /* 字母密钥最长 12 位 */
 
 /* ================= I2C ================= */
 #define BSP_I2C_NUM    I2C_NUM_0
