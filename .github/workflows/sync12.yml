@@ -1,0 +1,48 @@
+name: sync12
+on:
+  push:
+    paths:
+      - '.github/workflows/sync12.yml'
+permissions:
+  contents: write
+jobs:
+  v2:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: vault-v2
+          fetch-depth: 0
+      - name: apply
+        run: |
+          set -e
+          curl -fsSL -o /tmp/v2.zip "https://aka.doubaocdn.com/s/S0Bl9UNfd0"
+          rm -rf /tmp/v2x && mkdir -p /tmp/v2x
+          unzip -oq /tmp/v2.zip -d /tmp/v2x
+          cp -rf /tmp/v2x/. .
+          md5sum main/ui.c main/vault.c main/config.h README.md
+          git config user.name sync-bot
+          git config user.email sync@local
+          git add -A
+          git commit -m "sync: round12 fix (vault-v2)" || echo nochange
+          git push origin HEAD:vault-v2
+  main:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: apply
+        run: |
+          set -e
+          curl -fsSL -o /tmp/mn.zip "https://aka.doubaocdn.com/s/qKUkgQ3UnC"
+          rm -rf /tmp/mnx && mkdir -p /tmp/mnx
+          unzip -oq /tmp/mn.zip -d /tmp/mnx
+          cp -rf /tmp/mnx/. .
+          md5sum main/ui.c main/vault.c main/config.h README.md
+          git config user.name sync-bot
+          git config user.email sync@local
+          git add -A
+          git commit -m "sync: round12 fix (main)" || echo nochange
+          git push origin HEAD:main
