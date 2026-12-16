@@ -1,7 +1,7 @@
 # LCTXT-Reader V1.0（立创·实战派 ESP32-S3 / ESP-IDF 5.4）
 
 精简版 TXT 阅读器固件源码。五个部件：**开机 LOGO → 六位数字密码 → 离线文件选择 → 阅读器 → 字体切换**。
-2026-12-16 起密码页变成三个入口：阅读 / 2048 小游戏 / 加密相册（要再输字母密钥，见第九节）。
+2026-12-16 起密码页变成三个入口：阅读 / 游戏（人机五子棋 · 飞机大战）/ 加密相册（要再输字母密钥，见第九节）。
 相册区 2 MB、图压成 JPEG 存，能放 20 张以上；看图支持双击放大 2×/3× 与拖动平移。
 **不含**设置页、Wi-Fi、时间同步、网络下载。
 
@@ -103,9 +103,11 @@ main/
   reader.c / reader.h     分页渲染引擎（偏移分页）
   bookmark.c / bookmark.h 书签（NVS）
   gbk.c / gbk.h / gbk_table.c   GBK→Unicode 表
-  ui.c / ui.h             全部界面与交互（含字母密钥键盘、看图、销毁页、自检页）
-  game.c / game.h         2048 界面
-  game_logic.c / .h       2048 纯逻辑（可脱离硬件单测）
+  ui.c / ui.h             全部界面与交互（含字母密钥键盘、看图、销毁页、测试结果页）
+  game.c / game.h         游戏菜单 + 五子棋界面（15 路，人机）
+  gomoku.c / gomoku.h     五子棋纯逻辑与启发式 AI（可脱离硬件单测）
+  plane.c / plane.h       飞机大战（canvas 逐帧绘制）
+  cvdraw.h                RGB565 canvas 像素写入 / 字节交换
   crypto.c / crypto.h     PBKDF2 / AES-256-CBC / HMAC-SHA256
   vault.c / vault.h       相册区读写、密钥校验、解密、物理擦除
   font16.c / font12.c     4bpp 字库（GB2312 汉字 6763 + 标点符号 374，共 7137 字形）
