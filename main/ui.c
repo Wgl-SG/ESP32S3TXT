@@ -130,6 +130,7 @@ static lv_timer_t *s_sc_timer;
 static void ui_password(void);
 static void ui_files(void);
 static void ui_vault_key(void);
+static void cb_vback(lv_event_t *e);
 static void ui_vault_view(void);
 static void ui_wipe(void);
 static void ui_test_result(void);
@@ -1621,6 +1622,11 @@ static void ui_vault_key(void)
 
     lv_obj_t *okb = mk_btn(s, 7 + 6 * 44, 60 + 3 * 33, 42, 30, "确认", F_SMALL, lk_key_cb, (void *)(intptr_t)27);
     lv_obj_set_style_bg_color(okb, COL_ACC, 0);
+
+    /* 返回密码页：否则输错一次就再也退不出去，只能断电。
+     * 注意不回退 s_lk_fail —— 出去再进来仍然算同一次会话，两次错照样销毁 */
+    lv_obj_t *bk = mk_btn(s, 90, 198, 140, 30, "返回", F_SMALL, cb_vback, NULL);
+    lv_obj_set_style_bg_opa(bk, LV_OPA_60, 0);
 }
 
 /* ---------------- 5. 加密相册：看图 ----------------
@@ -1926,7 +1932,7 @@ static void wipe_tick(lv_timer_t *t)
             lv_bar_set_value(s_wbar, 100, LV_ANIM_OFF);
             lv_label_set_text(s_wpct, "100%");
             if (s_wmsg) lv_label_set_text(s_wmsg, "加载完成");
-            vault_wipe_flag_set(true);        /* 标记已销毁，重启后出自检页 */
+            vault_wipe_flag_set(true);        /* 标记已销毁，重启后开机静默复查 */
             lv_timer_del(t);
             lv_timer_create(wipe_reboot, 400, NULL);   /* 到 100% 立刻重启 */
             return;
