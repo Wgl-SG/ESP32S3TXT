@@ -44,3 +44,6 @@ void vault_wipe_flag_set(bool v);
 
 /* 开机自检：区域里已经没有有效头部 → 说明擦干净了 */
 bool vault_check_wiped(void);
+
+/* 开机后（不显示任何页面）复查一遍：上次销毁没擦干净就静默接着擦完 */
+void vault_wipe_resume(void);
