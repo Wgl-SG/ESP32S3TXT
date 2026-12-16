@@ -316,3 +316,7 @@ python3 tools/vault_pack.py -k HELLO -q 82 -o vault.bin 图1.jpg 图2.png ...
 | `vault-v2`（副分支） | 阅读 + 游戏 + **加密相册**（全套相册、擦除、测试页） | `#define FEATURE_VAULT 1` |
 
 相册相关的源码在两个分支里都在（`vault.c` / `crypto.c`），靠 `FEATURE_VAULT` 决定密码入口是否可达；这样两个分支只差一行开关，不用维护两份 ui.c。
+
+### 10.1 本轮修复（自查记录）
+
+原来「第二次密钥错误时记下这串错密钥」写在了 `vault_try()` 的 `memset(s_lk_pw, 0, ...)` 之后，存进 NVS `lkbad` 的是一串空字符串，导致销毁后重输同一串密钥只会提示「相册为空」、永远进不了测试页。现在改成在校验前先把本次输入拷到 `tried[]`，用完再清零，NVS 里存的是真正输错的那串（`ui.c` 的 `vault_try()`）。其余流程不变：100% → 0.4 s 后 `esp_restart()` → 自检页 → 2.6 s 后正常开机。
