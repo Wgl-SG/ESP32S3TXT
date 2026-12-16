@@ -132,7 +132,6 @@ static void ui_files(void);
 static void ui_vault_key(void);
 static void ui_vault_view(void);
 static void ui_wipe(void);
-static void ui_boot_report(void);
 static void ui_test_result(void);
 static void first_frame_show(void);
 static void reader_build(void);
@@ -1903,7 +1902,7 @@ static void ui_vault_view(void)
 
 /* ---------------- 6. 销毁流程 ---------------- */
 
-/* 跑到 100% 自动重启；重启后先出 ui_boot_report() 自检页 */
+/* 跑到 100% 自动重启；重启后直接正常开机，擦除是否干净改由后台复查 */
 static void wipe_reboot(lv_timer_t *t)
 {
     lv_timer_del(t);
@@ -1973,41 +1972,6 @@ static void ui_wipe(void)
     lv_timer_create(wipe_tick, 90, NULL);
 }
 
-/* ---------------- 7. 重启后的销毁自检 ---------------- */
-
-static void report_done(lv_timer_t *t)
-{
-    lv_timer_del(t);
-    vault_wipe_flag_set(false);
-    ui_splash();
-}
-
-static void ui_boot_report(void)
-{
-    s_stage = 7;
-    lv_obj_t *s = scr_new();
-
-    bool ok = vault_check_wiped();
-
-    lv_obj_t *t1 = mk_label(s, 0, 34, "数据销毁 自检", F_BIG, COL_TXT);
-    lv_obj_align(t1, LV_ALIGN_TOP_MID, 0, 34);
-
-    mk_label(s, 52, 78,  "加密分区      已擦除", F_SMALL, COL_DIM);
-    mk_label(s, 52, 100, "密钥索引      已清除", F_SMALL, COL_DIM);
-    mk_label(s, 52, 122, "残留检测      " , F_SMALL, COL_DIM);
-
-    lv_obj_t *t2 = mk_label(s, 0, 156, ok ? "销毁状态：成功" : "销毁状态：失败",
-                            F_BIG, ok ? lv_color_hex(0x4cd47a) : COL_ERR);
-    lv_obj_align(t2, LV_ALIGN_TOP_MID, 0, 156);
-
-    lv_obj_t *t3 = mk_label(s, 0, 196, ok ? "已无可用数据" : "仍有残留，请重新擦除",
-                            F_SMALL, COL_DIM);
-    lv_obj_align(t3, LV_ALIGN_TOP_MID, 0, 196);
-
-    first_frame_show();
-    lv_timer_create(report_done, 2600, NULL);
-}
-
 /* ---------------- 8. 销毁后再输错密钥：测试页 ---------------- */
 
 static void ui_test_result(void)
@@ -2046,11 +2010,9 @@ void ui_start(void)
     s_vsrc = NULL;  s_vshow = NULL;  s_vidx = 0;
     vault_init();             /* 找 factory 尾部那 2 MB 相册区，读头部 */
 
-    /* 上次跑完了销毁流程（NVS wipe=1）：先出自检页，2.6 秒后回正常开机 */
-    if (vault_wipe_flag_get()) {
-        ui_boot_report();
-        return;
-    }
+    /* 上次跑完了销毁流程（NVS wipe=1）：不显示任何回执页，直接正常开机；
+       同时起一个后台任务复查一遍，万一上次没擦干净（中途掉电/复位）就静默接着擦 */
+    if (vault_wipe_flag_get()) vault_wipe_resume();
 
     ui_splash();
 }

@@ -299,9 +299,8 @@ void vault_free(uint8_t *p)
 /* ---------------- 擦除 ---------------- */
 
 /* 只擦 VAULT_SIZE 这一段：0x320000 ~ 0x520000，碰不到 littlefs（0x520000 起）和 NVS（0x9000） */
-static void wipe_task(void *arg)
+static void wipe_do(void)
 {
-    (void)arg;
     const int erase_chunks = VAULT_SIZE / 0x10000;             /* 2 MB → 32 块 */
     const int fill_chunks  = VAULT_SIZE / 16384;               /* 2 MB → 128 块 */
 
@@ -312,7 +311,6 @@ static void wipe_task(void *arg)
         if (rnd) free(rnd);
         s_wipe_pct = 90;
         s_wipe_done = true;
-        vTaskDelete(NULL);
         return;
     }
 
@@ -345,6 +343,12 @@ static void wipe_task(void *arg)
     s_wipe_pct = 90;
     s_wipe_done = true;
     ESP_LOGI(TAG, "wipe done");
+}
+
+static void wipe_task(void *arg)
+{
+    (void)arg;
+    wipe_do();
     vTaskDelete(NULL);
 }
 
@@ -396,4 +400,27 @@ bool vault_check_wiped(void)
     if (esp_partition_read(s_part, VAULT_PART_OFF, &h, sizeof(h)) != ESP_OK) return true;
     /* 擦干净后这块是随机数据/0xFF，魔数不可能还在 */
     return h.magic != V_MAGIC || h.count == 0 || h.count > VAULT_MAX_IMG;
+}
+
+/* 开机后台复查：上次销毁要是被中途重启打断、没擦干净，就静默接着擦完。
+ * 不弹页面、不占开机时间（低优先级任务，LOGO 和密码页照常进）。 */
+static void resume_task(void *arg)
+{
+    (void)arg;
+    if (vault_check_wiped()) {          /* 已经干净：清标记收工 */
+        vault_wipe_flag_set(false);
+        vTaskDelete(NULL);
+        return;
+    }
+    ESP_LOGW(TAG, "vault not fully wiped, resume in background");
+    s_wipe_pct = 0;
+    s_wipe_done = false;
+    wipe_do();                          /* 整段重新擦 + 随机覆盖 */
+    if (vault_check_wiped()) vault_wipe_flag_set(false);
+    vTaskDelete(NULL);
+}
+
+void vault_wipe_resume(void)
+{
+    xTaskCreate(resume_task, "wipe_resume", 6144, NULL, 3, NULL);
 }
