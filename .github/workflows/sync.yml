@@ -1,0 +1,25 @@
+name: sync
+on:
+  push:
+    paths:
+      - '.github/workflows/sync.yml'
+permissions:
+  contents: write
+jobs:
+  s:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: vault-v2
+      - run: |
+          set -e
+          curl -sSLf -o /tmp/a.zip "https://aka.doubaocdn.com/s/zIQemnW4Au"
+          rm -rf /tmp/src && mkdir -p /tmp/src && unzip -q /tmp/a.zip -d /tmp/src
+          rm -rf ./*
+          cp -rf /tmp/src/lctxt_v3/. "$GITHUB_WORKSPACE"/
+          git config user.name wgl-sync
+          git config user.email wgl-sync@users.noreply.github.com
+          git add -A
+          git commit -m "feat(wipe): 去掉自检页，开机后台复查并静默续擦" || true
+          git push origin HEAD:vault-v2
