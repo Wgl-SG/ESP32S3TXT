@@ -36,3 +36,6 @@ CONFIG_LV_USE_USER_DATA=y
 
 # 无 TF 卡、无 Wi-Fi
 # CONFIG_FATFS_LFN_HEAP is not set
+
+# JPEG 解码输出走 RGB888→RGB565 的显式换算分支，保证小端序（LVGL 要的）
+CONFIG_JD_FORMAT_RGB888=y

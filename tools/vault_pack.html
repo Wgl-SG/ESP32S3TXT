@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LCTXT 加密相册打包器 · vault.bin</title>
+<style>
+  :root{
+    --bg:#0e0f12; --card:#17191f; --line:#262a33; --txt:#e7e9ee;
+    --dim:#8b93a3; --acc:#4f8cff; --ok:#3fbf7f; --err:#ff5d5d;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);
+       font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+  .wrap{max-width:760px;margin:0 auto;padding:28px 18px 64px}
+  h1{font-size:20px;margin:0 0 4px}
+  .sub{color:var(--dim);font-size:13px;margin-bottom:22px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;margin-bottom:16px}
+  .card h2{font-size:14px;margin:0 0 14px;color:var(--dim);font-weight:600;letter-spacing:.04em}
+  label{display:block;font-size:13px;color:var(--dim);margin-bottom:6px}
+  input[type=text],input[type=number]{
+    width:100%;background:#0b0c10;border:1px solid var(--line);border-radius:8px;
+    color:var(--txt);padding:10px 12px;font:inherit;letter-spacing:.14em;text-transform:uppercase}
+  input[type=range]{width:100%;accent-color:var(--acc)}
+  .row{display:flex;gap:14px;flex-wrap:wrap}
+  .row>div{flex:1 1 220px}
+  .drop{border:1.5px dashed var(--line);border-radius:10px;padding:26px;text-align:center;
+        color:var(--dim);cursor:pointer;transition:.15s}
+  .drop:hover,.drop.hot{border-color:var(--acc);color:var(--txt)}
+  ul{list-style:none;margin:12px 0 0;padding:0}
+  li{display:flex;gap:10px;align-items:center;padding:8px 10px;border-bottom:1px solid var(--line);
+     font-size:13px}
+  li:last-child{border-bottom:0}
+  li img{width:52px;height:39px;object-fit:cover;border-radius:5px;background:#000}
+  li .n{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  li .s{color:var(--dim);font-variant-numeric:tabular-nums}
+  button{background:var(--acc);border:0;border-radius:9px;color:#fff;padding:12px 20px;
+         font:inherit;font-weight:600;cursor:pointer;width:100%}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  .meta{color:var(--dim);font-size:12px;margin-top:12px;font-variant-numeric:tabular-nums}
+  .bar{height:6px;background:#0b0c10;border-radius:3px;overflow:hidden;margin-top:10px}
+  .bar>i{display:block;height:100%;width:0;background:var(--acc);transition:width .2s}
+  .ok{color:var(--ok)} .err{color:var(--err)}
+  code{background:#0b0c10;border:1px solid var(--line);border-radius:5px;padding:1px 6px;font-size:12px}
+  .note{font-size:12.5px;color:var(--dim);line-height:1.75}
+  .note b{color:var(--txt)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>加密相册打包器</h1>
+  <div class="sub">选图 → 压缩 → 加密 → 生成 <code>vault.bin</code>（2 MB），烧到 <code>0x320000</code>。全部在浏览器本地完成，图片不会上传。</div>
+
+  <div class="card">
+    <h2>1 · 字母密钥</h2>
+    <input id="key" type="text" placeholder="例：HELLO" maxlength="12" autocomplete="off" spellcheck="false">
+    <div class="meta">4~12 个字母，区分大小写；固件键盘只发大写，所以这里会自动转大写。换个密钥就重新打包烧一次，固件不用改。</div>
+  </div>
+
+  <div class="card">
+    <h2>2 · 选图片</h2>
+    <div class="drop" id="drop">
+      点这里选图，或把图片拖进来<br>
+      <span style="font-size:12px">JPG / PNG / WebP 都可，建议 20 张以内</span>
+    </div>
+    <input id="file" type="file" accept="image/*" multiple hidden>
+    <ul id="list"></ul>
+  </div>
+
+  <div class="card">
+    <h2>3 · 压缩</h2>
+    <div class="row">
+      <div>
+        <label>JPEG 质量 <span id="qv">0.82</span></label>
+        <input id="q" type="range" min="0.5" max="0.95" step="0.01" value="0.82">
+      </div>
+      <div>
+        <label>存储尺寸</label>
+        <input id="size" type="text" value="640 × 480（固定）" disabled>
+      </div>
+    </div>
+    <div class="meta">屏幕上 1× 看是 320×240，双击放大到 2×、3× 时用到的就是这 640×480 的细节。质量 0.8 左右，一张约 25~60 KB。</div>
+  </div>
+
+  <div class="card">
+    <h2>4 · 生成</h2>
+    <button id="go" disabled>生成 vault.bin</button>
+    <div class="bar"><i id="prog"></i></div>
+    <div class="meta" id="status">等待中</div>
+    <div class="meta" id="info"></div>
+  </div>
+
+  <div class="card">
+    <h2>烧录</h2>
+    <div class="note">
+      <b>1.</b> 产物烧到偏移 <code>0x320000</code>，占 2 MB（0x320000 ~ 0x520000）。<br>
+      <b>2.</b> 烧录工具里<b>取消</b>「Merged bin 智能加速烧录」，也<b>不要</b>勾 Erase NVS（会丢书签和阅读进度）。<br>
+      <b>3.</b> 固件只烧一次就行；以后换图、换密钥只重烧这一块。<br>
+      <b>4.</b> 在设备上连输两次错误密钥会物理擦除这 2 MB，擦完必须重新烧一次本文件。
+    </div>
+  </div>
+</div>
+
+<script>
+const REGION = 0x200000, HDR = 64, ENT = 72, ENT_MAX = 32, PAYLOAD = 0x1000;
+const MAGIC = 0x32544C56, VER = 2, ITERS = 15000, W = 640, H = 480, FMT_JPEG = 1;
+
+const $ = id => document.getElementById(id);
+const state = { files: [], busy: false };
+
+if (!window.crypto || !window.crypto.subtle) {
+  $('status').innerHTML = '<span class="err">这个浏览器没有 WebCrypto（file:// 在个别浏览器下会被禁）。请用 Chrome / Edge 打开，或把它放到 GitHub Pages 上。</span>';
+}
+
+/* ---------- 选图 ---------- */
+$('drop').onclick = () => $('file').click();
+$('file').onchange = e => addFiles([...e.target.files]);
+['dragenter','dragover'].forEach(ev => $('drop').addEventListener(ev, e => {
+  e.preventDefault(); $('drop').classList.add('hot');
+}));
+['dragleave','drop'].forEach(ev => $('drop').addEventListener(ev, e => {
+  e.preventDefault(); $('drop').classList.remove('hot');
+}));
+$('drop').addEventListener('drop', e => addFiles([...e.dataTransfer.files]));
+
+function addFiles(fs) {
+  fs.filter(f => f.type.startsWith('image/')).forEach(f => {
+    if (state.files.length < ENT_MAX) state.files.push(f);
+  });
+  render();
+}
+
+function render() {
+  const ul = $('list'); ul.innerHTML = '';
+  state.files.forEach((f, i) => {
+    const li = document.createElement('li');
+    const url = URL.createObjectURL(f);
+    li.innerHTML = `<img src="${url}" alt=""><span class="n"></span><span class="s"></span>
+      <button style="width:auto;padding:4px 10px;background:#2a2f3a;font-size:12px">移除</button>`;
+    li.querySelector('.n').textContent = f.name;
+    li.querySelector('.s').textContent = (f.size/1024).toFixed(0) + ' KB';
+    li.querySelector('button').onclick = () => { state.files.splice(i,1); render(); };
+    ul.appendChild(li);
+  });
+  $('go').disabled = state.busy || !state.files.length;
+  update();
+}
+
+$('q').oninput = () => { $('qv').textContent = (+$('q').value).toFixed(2); update(); };
+$('key').oninput = update;
+
+function keyOK() {
+  const k = $('key').value.trim();
+  return k.length >= 4 && k.length <= 12 && /^[A-Za-z]+$/.test(k);
+}
+
+function update() {
+  const ok = keyOK() && state.files.length > 0 && window.crypto && window.crypto.subtle;
+  $('go').disabled = state.busy || !ok;
+  if (!keyOK() && $('key').value.trim()) {
+    $('status').innerHTML = '<span class="err">密钥只能是 4~12 个英文字母</span>';
+  } else if (!$('key').value.trim()) {
+    $('status').textContent = '等待中';
+  }
+}
+
+/* ---------- 压缩 ---------- */
+async function compress(file, quality) {
+  const bmp = await createImageBitmap(file);
+  const cv = document.createElement('canvas');
+  cv.width = W; cv.height = H;
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+  const s = Math.min(W / bmp.width, H / bmp.height);
+  const dw = Math.round(bmp.width * s), dh = Math.round(bmp.height * s);
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(bmp, Math.round((W - dw) / 2), Math.round((H - dh) / 2), dw, dh);
+  bmp.close && bmp.close();
+  const blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', quality));
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+/* ---------- 加密 ---------- */
+async function derive(pw, salt) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw),
+    'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt, iterations: ITERS, hash: 'SHA-256' }, base, 512);
+  const k = new Uint8Array(bits);
+  return { enc: k.slice(0, 32), mac: k.slice(32, 64) };
+}
+
+function le16(v) { return new Uint8Array([v & 0xff, (v >> 8) & 0xff]); }
+function le32(v) { return new Uint8Array([v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >>> 24) & 0xff]); }
+function cat(...arrs) {
+  const n = arrs.reduce((a, x) => a + x.length, 0);
+  const out = new Uint8Array(n); let o = 0;
+  for (const x of arrs) { out.set(x, o); o += x.length; }
+  return out;
+}
+
+/* ---------- 主流程 ---------- */
+$('go').onclick = async () => {
+  if (state.busy) return;
+  state.busy = true; $('go').disabled = true;
+  $('info').textContent = '';
+
+  try {
+    const pw = $('key').value.trim().toUpperCase();
+    const q = +$('q').value;
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const { enc, mac } = await derive(pw, salt);
+
+    const region = new Uint8Array(REGION).fill(0xff);
+    let off = PAYLOAD, used = 0;
+    const ents = [];
+
+    for (let i = 0; i < state.files.length; i++) {
+      $('status').textContent = `压缩并加密 ${i + 1}/${state.files.length}…`;
+      $('prog').style.width = ((i) / state.files.length * 100) + '%';
+      await new Promise(r => setTimeout(r, 0));      // 让进度条先刷一下
+
+      const jpg = await compress(state.files[i], q);
+
+      // 明文补到 16 的整数倍：WebCrypto 的 AES-CBC 会自己加 PKCS#7，固件那边也是 PKCS#7
+      const iv = crypto.getRandomValues(new Uint8Array(16));
+      const key = await crypto.subtle.importKey('raw', enc, 'AES-CBC', false, ['encrypt']);
+      const ctBuf = await crypto.subtle.encrypt({ name: 'AES-CBC', iv }, key, jpg);
+      const ct = new Uint8Array(ctBuf);
+
+      const hkey = await crypto.subtle.importKey('raw', mac, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+      const macBuf = await crypto.subtle.sign('HMAC', hkey, cat(iv, le16(W), le16(H), le16(FMT_JPEG), ct));
+      const tag = new Uint8Array(macBuf);
+
+      if (off + ct.length > REGION) throw new Error('空间不够了：2 MB 装不下这么多图，减少张数或调低质量');
+
+      region.set(ct, off);
+      const name = ('IMG' + String(i + 1).padStart(2, '0')).slice(0, 10);
+      ents.push(cat(le32(off), le32(ct.length), le16(W), le16(H), le16(FMT_JPEG),
+                    iv, tag, new TextEncoder().encode(name)));
+      used += ct.length;
+      off = (off + ct.length + 0xfff) & ~0xfff;
+    }
+
+    // 头部
+    const hdr = cat(le32(MAGIC), le16(VER), le16(ents.length), le32(ITERS),
+                    salt, le16(ENT_MAX), new Uint8Array(34));
+    if (hdr.length !== HDR) throw new Error('头部长度错误 ' + hdr.length);
+    region.set(hdr, 0);
+
+    ents.forEach((e, i) => {
+      if (e.length !== ENT) throw new Error('条目长度错误 ' + e.length);
+      region.set(e, HDR + i * ENT);
+    });
+
+    $('prog').style.width = '100%';
+    const blob = new Blob([region], { type: 'application/octet-stream' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'vault.bin';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+
+    $('status').innerHTML = `<span class="ok">完成：${ents.length} 张，占用 ${(used/1024).toFixed(0)} KB / 2048 KB，已开始下载 vault.bin</span>`;
+    $('info').textContent = `salt=${[...salt].map(b => b.toString(16).padStart(2,'0')).join('')}  迭代=${ITERS}  烧录偏移=0x320000`;
+  } catch (err) {
+    $('status').innerHTML = `<span class="err">失败：${err.message}</span>`;
+    $('prog').style.width = '0';
+  } finally {
+    state.busy = false;
+    $('go').disabled = !(keyOK() && state.files.length);
+  }
+};
+</script>
+</body>
+</html>

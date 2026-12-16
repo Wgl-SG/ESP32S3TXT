@@ -12,17 +12,20 @@
 #include "freertos/task.h"
 #include "nvs.h"
 #include "mbedtls/md.h"
+#include "jpeg_decoder.h"
 
 static const char *TAG = "vault";
 
-#define V_MAGIC     0x31544C56u        /* "VLT1" */
-#define V_VER       1
+#define V_MAGIC     0x32544C56u        /* "VLT2" */
+#define V_VER       2
 #define V_HDR_SZ    64
 #define V_ENT_SZ    72
-#define V_ENT_MAX   8
 #define V_PAYLOAD   0x1000u
 #define NVS_NS      "lctxt"
 #define NVS_KEY_WIPE "wipe"
+
+#define FMT_RAW     0                  /* 裸 RGB565 小端 */
+#define FMT_JPEG    1                  /* 压缩过的 JPEG */
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;
@@ -30,7 +33,8 @@ typedef struct __attribute__((packed)) {
     uint16_t count;
     uint32_t iters;
     uint8_t  salt[16];
-    uint8_t  rsv[36];
+    uint16_t ent_max;
+    uint8_t  rsv[34];
 } v_hdr_t;
 
 typedef struct __attribute__((packed)) {
@@ -38,9 +42,10 @@ typedef struct __attribute__((packed)) {
     uint32_t len;
     uint16_t w;
     uint16_t h;
+    uint16_t fmt;
     uint8_t  iv[16];
     uint8_t  mac[32];
-    char     name[12];
+    char     name[10];
 } v_ent_t;
 
 static const esp_partition_t *s_part;
@@ -65,8 +70,9 @@ void vault_init(void)
         ESP_LOGW(TAG, "no factory partition");
         return;
     }
-    if (s_part->size < (VAULT_PART_OFF + VAULT_SIZE)) {
-        ESP_LOGW(TAG, "factory too small: %u", (unsigned)s_part->size);
+    if (s_part->size < (uint32_t)(VAULT_PART_OFF + VAULT_SIZE)) {
+        ESP_LOGW(TAG, "factory too small: %u < %u", (unsigned)s_part->size,
+                 (unsigned)(VAULT_PART_OFF + VAULT_SIZE));
         s_part = NULL;
         return;
     }
@@ -76,7 +82,8 @@ void vault_init(void)
         memset(&s_hdr, 0, sizeof(s_hdr));
         return;
     }
-    if (s_hdr.magic != V_MAGIC || s_hdr.ver != V_VER || s_hdr.count > V_ENT_MAX) {
+    if (s_hdr.magic != V_MAGIC || s_hdr.ver != V_VER ||
+        s_hdr.count > VAULT_MAX_IMG || s_hdr.ent_max > VAULT_MAX_IMG) {
         ESP_LOGI(TAG, "no vault payload");
         memset(&s_hdr, 0, sizeof(s_hdr));
         return;
@@ -103,11 +110,11 @@ bool vault_has_data(void)
 
 const char *vault_name(int i)
 {
-    static char buf[13];
+    static char buf[11];
     v_ent_t e;
     if (!read_ent(i, &e)) return "";
-    memcpy(buf, e.name, 12);
-    buf[12] = '\0';
+    memcpy(buf, e.name, 10);
+    buf[10] = '\0';
     return buf;
 }
 
@@ -124,11 +131,12 @@ bool vault_unlocked(void)
     return s_unlocked;
 }
 
-/* 流式验签：mac = HMAC(mac_key, iv || w || h || ct)，避免为了验签把整张图读进内存两遍 */
+/* 流式验签：mac = HMAC(mac_key, iv || w || h || fmt || ct)，不把整张图读进内存两遍 */
 static bool verify_ent(const v_ent_t *e)
 {
     if (e->len == 0 || e->len > VAULT_SIZE || e->off < V_PAYLOAD ||
         (e->off + e->len) > VAULT_SIZE || (e->len % 16) != 0) return false;
+    if (e->fmt != FMT_RAW && e->fmt != FMT_JPEG) return false;
 
     const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
     if (!info) return false;
@@ -137,8 +145,9 @@ static bool verify_ent(const v_ent_t *e)
     mbedtls_md_init(&ctx);
     if (mbedtls_md_setup(&ctx, info, 1) != 0) { mbedtls_md_free(&ctx); return false; }
 
-    uint8_t wh[4] = { (uint8_t)(e->w & 0xFF), (uint8_t)(e->w >> 8),
-                      (uint8_t)(e->h & 0xFF), (uint8_t)(e->h >> 8) };
+    uint8_t whf[6] = { (uint8_t)(e->w & 0xFF), (uint8_t)(e->w >> 8),
+                       (uint8_t)(e->h & 0xFF), (uint8_t)(e->h >> 8),
+                       (uint8_t)(e->fmt & 0xFF), (uint8_t)(e->fmt >> 8) };
     uint8_t *chunk = (uint8_t *)malloc(2048);
     uint8_t   mac[32];
     bool ok = false;
@@ -146,7 +155,7 @@ static bool verify_ent(const v_ent_t *e)
     if (chunk) {
         mbedtls_md_hmac_starts(&ctx, s_key + 32, 32);
         mbedtls_md_hmac_update(&ctx, e->iv, 16);
-        mbedtls_md_hmac_update(&ctx, wh, 4);
+        mbedtls_md_hmac_update(&ctx, whf, 6);
 
         uint32_t done = 0;
         while (done < e->len) {
@@ -187,6 +196,57 @@ bool vault_unlock(const char *pw)
     return true;
 }
 
+/* ---------------- JPEG → RGB565 ---------------- */
+
+/* 输出小端 RGB565，和 LVGL 的 16bpp 内存布局一致（swap_color_bytes = 0）。
+ * 走 JD_FORMAT=RGB888 的转换分支，字节序由 esp_jpeg 明确换算，不依赖 tjpgd 内部顺序。 */
+static uint8_t *jpeg_to_rgb565(const uint8_t *jpg, uint32_t len, int *ow, int *oh)
+{
+    esp_jpeg_image_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.indata = (uint8_t *)jpg;
+    cfg.indata_size = len;
+    cfg.out_format = JPEG_IMAGE_FORMAT_RGB565;
+    cfg.out_scale = JPEG_IMAGE_SCALE_0;
+    cfg.flags.swap_color_bytes = 0;
+
+    esp_jpeg_image_output_t info;
+    memset(&info, 0, sizeof(info));
+    if (esp_jpeg_get_image_info(&cfg, &info) != ESP_OK) {
+        ESP_LOGW(TAG, "jpeg info fail");
+        return NULL;
+    }
+    if (info.width == 0 || info.height == 0 ||
+        info.width > VAULT_SRC_MAX_W || info.height > VAULT_SRC_MAX_H) {
+        ESP_LOGW(TAG, "jpeg size %ux%u rejected", info.width, info.height);
+        return NULL;
+    }
+
+    size_t need = (size_t)info.width * info.height * 2;
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) buf = (uint8_t *)malloc(need);
+    if (!buf) return NULL;
+
+    cfg.outbuf = buf;
+    cfg.outbuf_size = need;
+
+    esp_jpeg_image_output_t out;
+    memset(&out, 0, sizeof(out));
+    if (esp_jpeg_decode(&cfg, &out) != ESP_OK) {
+        ESP_LOGW(TAG, "jpeg decode fail");
+        free(buf);
+        return NULL;
+    }
+    if (out.width != info.width || out.height != info.height) {
+        free(buf);
+        return NULL;
+    }
+
+    if (ow) *ow = out.width;
+    if (oh) *oh = out.height;
+    return buf;
+}
+
 /* ---------------- 取图 ---------------- */
 
 uint8_t *vault_image(int i, int *w, int *h)
@@ -198,9 +258,6 @@ uint8_t *vault_image(int i, int *w, int *h)
         ESP_LOGW(TAG, "img %d mac fail", i);
         return NULL;
     }
-
-    uint32_t need = (uint32_t)e.w * e.h * 2;
-    if (need == 0 || need > e.len) return NULL;
 
     uint8_t *buf = (uint8_t *)heap_caps_malloc(e.len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!buf) buf = (uint8_t *)malloc(e.len);
@@ -215,9 +272,22 @@ uint8_t *vault_image(int i, int *w, int *h)
         return NULL;
     }
 
-    if (w) *w = e.w;
-    if (h) *h = e.h;
-    return buf;
+    if (e.fmt == FMT_RAW) {
+        uint32_t need = (uint32_t)e.w * e.h * 2;
+        if (need == 0 || need > e.len) { free(buf); return NULL; }
+        if (w) *w = e.w;
+        if (h) *h = e.h;
+        return buf;
+    }
+
+    /* JPEG：解密后的这块就是原始 jpg 字节，用它解码，再释放密文缓冲 */
+    int jw = 0, jh = 0;
+    uint8_t *rgb = jpeg_to_rgb565(buf, e.len, &jw, &jh);
+    free(buf);
+    if (!rgb) return NULL;
+    if (w) *w = jw;
+    if (h) *h = jh;
+    return rgb;
 }
 
 void vault_free(uint8_t *p)
@@ -228,29 +298,46 @@ void vault_free(uint8_t *p)
 
 /* ---------------- 擦除 ---------------- */
 
+/* 只擦 VAULT_SIZE 这一段：0x320000 ~ 0x520000，碰不到 littlefs（0x520000 起）和 NVS（0x9000） */
 static void wipe_task(void *arg)
 {
     (void)arg;
-    uint8_t *rnd = (uint8_t *)malloc(16384);
+    const int erase_chunks = VAULT_SIZE / 0x10000;             /* 2 MB → 32 块 */
+    const int fill_chunks  = VAULT_SIZE / 16384;               /* 2 MB → 128 块 */
 
-    if (!s_ready) { s_wipe_pct = 90; s_wipe_done = true; vTaskDelete(NULL); return; }
+    uint8_t *rnd = (uint8_t *)heap_caps_malloc(16384, MALLOC_CAP_8BIT);
+    if (!rnd) rnd = (uint8_t *)malloc(16384);
 
-    /* 1) 整段擦成 0xFF（1 MB = 16 × 64 KB），占总进度 0~16% */
-    for (int i = 0; i < 16; i++) {
-        esp_partition_erase_range(s_part, VAULT_PART_OFF + (uint32_t)i * 0x10000, 0x10000);
-        s_wipe_pct = (i + 1) * 16 / 16;
-        vTaskDelay(1);
+    if (!s_ready) {
+        if (rnd) free(rnd);
+        s_wipe_pct = 90;
+        s_wipe_done = true;
+        vTaskDelete(NULL);
+        return;
     }
 
-    /* 2) 用随机数据覆盖（1 MB / 16 KB = 64 块），16~90% */
+    /* 1) 整段擦成 0xFF，占 0~16% */
+    for (int i = 0; i < erase_chunks; i++) {
+        esp_err_t err = esp_partition_erase_range(s_part,
+                                                  VAULT_PART_OFF + (uint32_t)i * 0x10000,
+                                                  0x10000);
+        if (err != ESP_OK) ESP_LOGW(TAG, "erase %d err %d", i, err);
+        s_wipe_pct = (i + 1) * 16 / erase_chunks;
+        vTaskDelay(1);
+    }
+    /* 头部先没了，之后就算掉电也读不出条目表 */
+    memset(&s_hdr, 0, sizeof(s_hdr));
+
+    /* 2) 随机数据覆盖，16~90% */
     if (rnd) {
-        for (int i = 0; i < 64; i++) {
+        for (int i = 0; i < fill_chunks; i++) {
             crypto_random(rnd, 16384);
-            esp_partition_write(s_part, VAULT_PART_OFF + (uint32_t)i * 16384, rnd, 16384);
-            s_wipe_pct = 16 + (i + 1) * 74 / 64;
+            esp_err_t err = esp_partition_write(s_part, VAULT_PART_OFF + (uint32_t)i * 16384,
+                                                rnd, 16384);
+            if (err != ESP_OK) ESP_LOGW(TAG, "fill %d err %d", i, err);
+            s_wipe_pct = 16 + (i + 1) * 74 / fill_chunks;
             vTaskDelay(1);
         }
-        /* 别留随机数在内存里 */
         memset(rnd, 0, 16384);
         free(rnd);
     }
@@ -307,6 +394,6 @@ bool vault_check_wiped(void)
     if (!s_ready) return true;
     v_hdr_t h;
     if (esp_partition_read(s_part, VAULT_PART_OFF, &h, sizeof(h)) != ESP_OK) return true;
-    /* 擦干净后这块是纯 0xFF，头部魔数不可能还在 */
-    return h.magic != V_MAGIC || h.count == 0 || h.count > V_ENT_MAX;
+    /* 擦干净后这块是随机数据/0xFF，魔数不可能还在 */
+    return h.magic != V_MAGIC || h.count == 0 || h.count > VAULT_MAX_IMG;
 }

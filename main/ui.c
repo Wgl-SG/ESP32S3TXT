@@ -80,9 +80,18 @@ static int      s_stage;      /* 0=LOGO 1=密码 2=文件 3=阅读 4=字母密�
 
 /* ---- 加密相册 / 小游戏入口 ---- */
 static int        s_vidx;
-static uint8_t   *s_vbuf;                 /* 当前这一张解密后的 RGB565，PSRAM */
+static uint8_t   *s_vsrc;                 /* 解密 + JPEG 解码后的源图 RGB565（PSRAM） */
+static uint8_t   *s_vshow;                /* 320×240 显示缓冲（缩放后） */
+static int        s_vw, s_vh;             /* 源图尺寸 */
 static lv_img_dsc_t s_vdsc;               /* 必须常驻，lv_img 只存指针 */
-static lv_obj_t  *s_vimg, *s_vcnt, *s_vmsg;
+static lv_obj_t  *s_vimg, *s_vcnt, *s_vmsg, *s_vzoom_lbl, *s_vhint;
+static int        s_vzoom = 1;            /* 1× / 2× / 3× */
+static int        s_vox, s_voy;           /* 源图里可见窗口的左上角 */
+static int        s_vsx0, s_vsy0;
+static lv_point_t s_vp0;
+static bool       s_vdrag;
+static uint32_t   s_vtap_t;               /* 上次轻点时刻，判双击 */
+static int        s_vtap_x, s_vtap_y;
 static int        s_lk_n, s_lk_fail;
 static char       s_lk_pw[VAULT_KEY_MAX + 1];
 static lv_obj_t  *s_lk_dots, *s_lk_msg;
@@ -150,9 +159,12 @@ static lv_obj_t *scr_new(void)
     s_num_lbl = NULL;  s_br_lbl = NULL;  s_br_slider = NULL;
     s_tip = NULL;
     s_vimg = NULL;     s_vcnt = NULL;    s_vmsg = NULL;
+    s_vzoom_lbl = NULL; s_vhint = NULL;
     s_lk_dots = NULL;  s_lk_msg = NULL;
     s_wbar = NULL;     s_wpct = NULL;    s_wmsg = NULL;
-    if (s_vbuf) { vault_free(s_vbuf); s_vbuf = NULL; }   /* 换屏就把明文图清掉 */
+    if (s_vsrc) { vault_free(s_vsrc); s_vsrc = NULL; }   /* 换屏就把明文图清掉 */
+    if (s_vshow) { free(s_vshow); s_vshow = NULL; }
+    s_vzoom = 1; s_vox = s_voy = 0; s_vtap_t = 0; s_vdrag = false;
     memset(&s_vdsc, 0, sizeof(s_vdsc));
     if (s_pwd_timer) { lv_timer_del(s_pwd_timer); s_pwd_timer = NULL; }
     lv_obj_set_style_bg_color(s, COL_BG, 0);
@@ -1563,7 +1575,162 @@ static void ui_vault_key(void)
     lv_obj_set_style_bg_color(okb, COL_ACC, 0);
 }
 
-/* ---------------- 5. 加密相册：看图 ---------------- */
+/* ---------------- 5. 加密相册：看图 ----------------
+ * 源图是压缩过的 JPEG（通常 640×480），先解成 RGB565，再按 zoom 采到 320×240 的显示缓冲：
+ *   1×  整张铺满（640→320 走 2×2 盒式平均）
+ *   2×  取源图中 320×240 的一块放大
+ *   3×  取源图中约 214×160 的一块放大
+ * 双击在 1× → 2× → 3× → 1× 之间循环，并以双击点为锚；放大后按住拖动平移；
+ * 1× 时左右滑切换上一张/下一张；长按返回密码页。 */
+
+#define VW 320
+#define VH 240
+
+static void vault_render(void)
+{
+    if (!s_vsrc || !s_vshow || s_vw <= 0 || s_vh <= 0) return;
+
+    int vw = s_vw / s_vzoom;          /* 可见源窗口 */
+    int vh = s_vh / s_vzoom;
+    if (vw < 1) vw = 1;
+    if (vh < 1) vh = 1;
+    if (vw > s_vw) vw = s_vw;
+    if (vh > s_vh) vh = s_vh;
+
+    if (s_vox < 0) s_vox = 0;
+    if (s_voy < 0) s_voy = 0;
+    if (s_vox > s_vw - vw) s_vox = s_vw - vw;
+    if (s_voy > s_vh - vh) s_voy = s_vh - vh;
+
+    uint16_t *dst = (uint16_t *)s_vshow;
+    const uint16_t *src = (const uint16_t *)s_vsrc;
+
+    if (s_vzoom == 1 && s_vw == VW * 2 && s_vh == VH * 2) {
+        /* 640×480 → 320×240：2×2 盒式平均。76,800 像素，S3 上约 3 ms */
+        for (int y = 0; y < VH; y++) {
+            const uint16_t *r0 = src + (size_t)(y * 2) * s_vw;
+            const uint16_t *r1 = r0 + s_vw;
+            uint16_t *d = dst + (size_t)y * VW;
+            for (int x = 0; x < VW; x++) {
+                uint32_t a = r0[2 * x], b = r0[2 * x + 1];
+                uint32_t c = r1[2 * x], e = r1[2 * x + 1];
+                uint32_t r = ((a >> 11 & 0x1Fu) + (b >> 11 & 0x1Fu) +
+                              (c >> 11 & 0x1Fu) + (e >> 11 & 0x1Fu)) >> 2;
+                uint32_t g = ((a >> 5 & 0x3Fu) + (b >> 5 & 0x3Fu) +
+                              (c >> 5 & 0x3Fu) + (e >> 5 & 0x3Fu)) >> 2;
+                uint32_t b2 = ((a & 0x1Fu) + (b & 0x1Fu) + (c & 0x1Fu) + (e & 0x1Fu)) >> 2;
+                d[x] = (uint16_t)((r << 11) | (g << 5) | b2);
+            }
+        }
+    } else {
+        /* 通用路径：最近邻（放大时就是它，不做插值，边缘更利落） */
+        for (int y = 0; y < VH; y++) {
+            int sy = s_voy + (int)((int64_t)y * vh / VH);
+            if (sy >= s_vh) sy = s_vh - 1;
+            const uint16_t *row = src + (size_t)sy * s_vw;
+            uint16_t *d = dst + (size_t)y * VW;
+            for (int x = 0; x < VW; x++) {
+                int sx = s_vox + (int)((int64_t)x * vw / VW);
+                if (sx >= s_vw) sx = s_vw - 1;
+                d[x] = row[sx];
+            }
+        }
+    }
+    if (s_vimg) lv_obj_invalidate(s_vimg);
+}
+
+static void vault_zoom_refresh(void)
+{
+    if (!s_vzoom_lbl) return;
+    char b[8];
+    snprintf(b, sizeof(b), "%dX", s_vzoom);
+    lv_label_set_text(s_vzoom_lbl, b);
+}
+
+static void vault_set_zoom(int z, int px, int py)
+{
+    if (z < 1) z = 1;
+    if (z > 3) z = 3;
+
+    /* 记下触摸点对应的源图坐标，换 zoom 后让它还留在指下 */
+    int vw = s_vw / s_vzoom, vh = s_vh / s_vzoom;
+    if (vw < 1) vw = 1;
+    if (vh < 1) vh = 1;
+    int sx = s_vox + (int)((int64_t)px * vw / VW);
+    int sy = s_voy + (int)((int64_t)py * vh / VH);
+
+    s_vzoom = z;
+    if (z == 1) {
+        s_vox = 0;
+        s_voy = 0;
+    } else {
+        vw = s_vw / z;
+        vh = s_vh / z;
+        s_vox = sx - (int)((int64_t)px * vw / VW);
+        s_voy = sy - (int)((int64_t)py * vh / VH);
+    }
+    vault_render();
+    vault_zoom_refresh();
+}
+
+static void vault_show(int i);
+
+static void vault_ev(lv_event_t *e)
+{
+    lv_event_code_t c = lv_event_get_code(e);
+    lv_indev_t *indev = lv_indev_get_act();
+    lv_point_t p = { 0, 0 };
+    if (indev) lv_indev_get_point(indev, &p);
+
+    if (c == LV_EVENT_PRESSED) {
+        s_vp0 = p;
+        s_vsx0 = s_vox;
+        s_vsy0 = s_voy;
+        s_vdrag = false;
+        return;
+    }
+
+    if (c == LV_EVENT_PRESSING) {
+        int dx = p.x - s_vp0.x, dy = p.y - s_vp0.y;
+        if (dx > 6 || dx < -6 || dy > 6 || dy < -6) s_vdrag = true;
+        if (s_vdrag && s_vzoom > 1) {
+            int vw = s_vw / s_vzoom, vh = s_vh / s_vzoom;
+            if (vw < 1) vw = 1;
+            if (vh < 1) vh = 1;
+            s_vox = s_vsx0 - (int)((int64_t)dx * vw / VW);
+            s_voy = s_vsy0 - (int)((int64_t)dy * vh / VH);
+            vault_render();
+        }
+        return;
+    }
+
+    if (c == LV_EVENT_RELEASED) {
+        int dx = p.x - s_vp0.x, dy = p.y - s_vp0.y;
+        if (!s_vdrag) {
+            uint32_t now = lv_tick_get();
+            bool near = (p.x - s_vtap_x) <= 40 && (s_vtap_x - p.x) <= 40 &&
+                        (p.y - s_vtap_y) <= 40 && (s_vtap_y - p.y) <= 40;
+            if (s_vtap_t && (now - s_vtap_t) < 380 && near) {
+                int z = s_vzoom + 1;
+                if (z > 3) z = 1;
+                vault_set_zoom(z, p.x, p.y);
+                s_vtap_t = 0;
+            } else {
+                s_vtap_t = now ? now : 1;
+                s_vtap_x = p.x;
+                s_vtap_y = p.y;
+            }
+        } else if (s_vzoom == 1 && (dx < -70 || dx > 70) && dy < 70 && dy > -70) {
+            /* 1× 时左右滑切换：往左滑看下一张 */
+            vault_show(dx < 0 ? s_vidx + 1 : s_vidx - 1);
+        }
+        return;
+    }
+
+    if (c == LV_EVENT_LONG_PRESSED) {
+        if (!s_vdrag && s_vzoom == 1) ui_goto_password();
+    }
+}
 
 static void vault_show(int i)
 {
@@ -1574,8 +1741,7 @@ static void vault_show(int i)
     if (i >= n) i = n - 1;
     s_vidx = i;
 
-    if (s_vbuf) { vault_free(s_vbuf); s_vbuf = NULL; }
-    lv_img_set_src(s_vimg, NULL);
+    if (s_vsrc) { vault_free(s_vsrc); s_vsrc = NULL; }
 
     if (s_vmsg) {
         lv_obj_clear_flag(s_vmsg, LV_OBJ_FLAG_HIDDEN);
@@ -1584,64 +1750,104 @@ static void vault_show(int i)
     lv_refr_now(NULL);
 
     int w = 0, h = 0;
-    s_vbuf = vault_image(i, &w, &h);
-    if (!s_vbuf) {
+    s_vsrc = vault_image(i, &w, &h);
+    if (!s_vsrc) {
         if (s_vmsg) lv_label_set_text(s_vmsg, "这张解不开");
         return;
     }
+    s_vw = w;
+    s_vh = h;
+
     if (s_vmsg) lv_obj_add_flag(s_vmsg, LV_OBJ_FLAG_HIDDEN);
 
-    s_vdsc.header.always_zero = 0;
-    s_vdsc.header.cf = LV_IMG_CF_TRUE_COLOR;
-    s_vdsc.header.w = (uint32_t)w;
-    s_vdsc.header.h = (uint32_t)h;
-    s_vdsc.data_size = (uint32_t)w * (uint32_t)h * 2;
-    s_vdsc.data = s_vbuf;
-    lv_img_set_src(s_vimg, &s_vdsc);
+    s_vzoom = 1;
+    s_vox = s_voy = 0;
+    s_vtap_t = 0;
+    vault_render();
+    vault_zoom_refresh();
 
     if (s_vcnt) {
-        char b[32];
+        char b[24];
         snprintf(b, sizeof(b), "%d/%d", i + 1, n);
         lv_label_set_text(s_vcnt, b);
     }
+    if (s_vhint) lv_obj_add_flag(s_vhint, LV_OBJ_FLAG_HIDDEN);
 }
 
-static void cb_vprev(lv_event_t *e) { (void)e; vault_show(s_vidx - 1); }
-static void cb_vnext(lv_event_t *e) { (void)e; vault_show(s_vidx + 1); }
 static void cb_vback(lv_event_t *e) { (void)e; ui_goto_password(); }
+
+static void vault_hint_timer(lv_timer_t *t)
+{
+    lv_obj_t *o = (lv_obj_t *)t->user_data;
+    if (o == s_vhint) {
+        if (o) lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_timer_del(t);
+}
 
 static void ui_vault_view(void)
 {
     s_stage = 5;
     lv_obj_t *s = scr_new();
 
+    if (!s_vshow) {
+        s_vshow = (uint8_t *)heap_caps_malloc((size_t)VW * VH * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_vshow) s_vshow = (uint8_t *)malloc((size_t)VW * VH * 2);
+    }
+    if (!s_vshow) {
+        mk_label(s, 0, 100, "内存不足", F_BIG, COL_ERR);
+        return;
+    }
+    memset(s_vshow, 0, (size_t)VW * VH * 2);
+
+    s_vdsc.header.always_zero = 0;
+    s_vdsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+    s_vdsc.header.w = VW;
+    s_vdsc.header.h = VH;
+    s_vdsc.data_size = (uint32_t)VW * VH * 2;
+    s_vdsc.data = s_vshow;
+
     s_vimg = lv_img_create(s);
     lv_obj_set_pos(s_vimg, 0, 0);
+    lv_img_set_src(s_vimg, &s_vdsc);
+    lv_obj_add_flag(s_vimg, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(s_vimg, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(s_vimg, vault_ev, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(s_vimg, vault_ev, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(s_vimg, vault_ev, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(s_vimg, vault_ev, LV_EVENT_LONG_PRESSED, NULL);
 
     s_vmsg = mk_label(s, 0, 104, "解密中…", F_BIG, COL_TXT);
     lv_obj_align(s_vmsg, LV_ALIGN_TOP_MID, 0, 104);
 
+    /* 左上：张数 + 倍率 */
     s_vcnt = mk_label(s, 6, 6, "", F_SMALL, lv_color_hex(0xffffff));
     lv_obj_set_style_bg_color(s_vcnt, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_bg_opa(s_vcnt, LV_OPA_70, 0);
+    lv_obj_set_style_bg_opa(s_vcnt, LV_OPA_60, 0);
     lv_obj_set_style_pad_all(s_vcnt, 3, 0);
     lv_obj_set_style_radius(s_vcnt, 4, 0);
 
-    lv_obj_t *bar = lv_obj_create(s);
-    lv_obj_set_pos(bar, 0, 214);
-    lv_obj_set_size(bar, BSP_LCD_H_RES, 26);
-    lv_obj_set_style_bg_color(bar, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_bg_opa(bar, LV_OPA_70, 0);
-    lv_obj_set_style_border_width(bar, 0, 0);
-    lv_obj_set_style_radius(bar, 0, 0);
-    lv_obj_set_style_pad_all(bar, 0, 0);
-    lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+    s_vzoom_lbl = mk_label(s, 6, 28, "1X", F_SMALL, lv_color_hex(0xffffff));
+    lv_obj_set_style_bg_color(s_vzoom_lbl, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(s_vzoom_lbl, LV_OPA_60, 0);
+    lv_obj_set_style_pad_all(s_vzoom_lbl, 3, 0);
+    lv_obj_set_style_radius(s_vzoom_lbl, 4, 0);
 
-    mk_btn(bar, 4, 2, 96, 22, "上一张", F_SMALL, cb_vprev, NULL);
-    mk_btn(bar, 112, 2, 96, 22, "返回", F_SMALL, cb_vback, NULL);
-    mk_btn(bar, 220, 2, 96, 22, "下一张", F_SMALL, cb_vnext, NULL);
+    /* 右上：返回（半透明，不挡视线） */
+    lv_obj_t *bk = mk_btn(s, 320 - 58 - 6, 6, 58, 24, "返回", F_SMALL, cb_vback, NULL);
+    lv_obj_set_style_bg_opa(bk, LV_OPA_60, 0);
+
+    /* 底部提示，2.5 秒后自己消失 */
+    s_vhint = mk_label(s, 0, 210, "双击放大  左右滑切换  长按返回", F_SMALL, lv_color_hex(0xffffff));
+    lv_obj_align(s_vhint, LV_ALIGN_TOP_MID, 0, 210);
+    lv_obj_set_style_bg_color(s_vhint, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(s_vhint, LV_OPA_60, 0);
+    lv_obj_set_style_pad_all(s_vhint, 3, 0);
+    lv_obj_set_style_radius(s_vhint, 4, 0);
 
     vault_show(0);
+
+    lv_timer_create(vault_hint_timer, 2500, s_vhint);
 }
 
 /* ---------------- 6. 销毁流程 ---------------- */
@@ -1767,7 +1973,7 @@ void ui_start(void)
     bright_load();            /* 先读出上次的亮度，LOGO 页点亮背光时直接用 */
 
     s_lk_n = 0;  s_lk_fail = 0;
-    s_vbuf = NULL;  s_vidx = 0;
+    s_vsrc = NULL;  s_vshow = NULL;  s_vidx = 0;
     vault_init();             /* 找 factory 尾部那 1 MB 相册区，读头部 */
 
     /* 上次是"擦除后重启"，先出销毁自检页，2.6 秒后回正常开机 */

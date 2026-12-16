@@ -26,4 +26,6 @@ idf_component_register(
         esp_lcd_touch_ft5x06
         lvgl
         mbedtls
+        esp_jpeg
+        esp_partition
 )
