@@ -477,6 +477,10 @@ static void ui_splash(void)
      * 不会先闪一屏未初始化的乱码。 */
     first_frame_show();
     xTaskCreatePinnedToCore(load_task, "load", 8192, NULL, 4, NULL, 1);
+
+    /* 上次的销毁流程要是被中途打断（NVS wipe=1），现在才在后台接着擦：
+     * LOGO 已经整帧进 GRAM、背光也亮了，擦除再占 flash 也不会让人以为死机。 */
+    if (vault_wipe_flag_get()) vault_wipe_resume();
 }
 
 /* ---------------- 2. 密码 ---------------- */
@@ -1976,6 +1980,13 @@ static void ui_wipe(void)
     s_wmsg = mk_label(s, 0, 166, "正在加载中", F_SMALL, COL_DIM);
     lv_obj_align(s_wmsg, LV_ALIGN_TOP_MID, 0, 166);
 
+    /* 擦除会连续占用 flash 十几秒，先把这一页真正刷到屏上、并把背光抬到看得见的亮度：
+     * 用户设过 20% 亮度时，擦除中黑着屏和“死机”根本分不出来。
+     * 亮度不写回 NVS，重启后仍按原来的档位恢复。 */
+    if (s_bright < 60) bsp_backlight_set(60);
+    lv_refr_now(NULL);
+    wait_flush_done(60);
+
     vault_wipe_start();
     lv_timer_create(wipe_tick, 90, NULL);
 }
@@ -2018,9 +2029,9 @@ void ui_start(void)
     s_vsrc = NULL;  s_vshow = NULL;  s_vidx = 0;
     vault_init();             /* 找 factory 尾部那 2 MB 相册区，读头部 */
 
-    /* 上次跑完了销毁流程（NVS wipe=1）：不显示任何回执页，直接正常开机；
-       同时起一个后台任务复查一遍，万一上次没擦干净（中途掉电/复位）就静默接着擦 */
-    if (vault_wipe_flag_get()) vault_wipe_resume();
+    /* 上次跑完了销毁流程（NVS wipe=1）：不显示任何回执页，直接正常开机。
+       后台复查不放在这里 —— 必须在 LOGO 页刷完、背光点亮之后再起，
+       否则擦除抢 flash 时用户只看到一块黑屏（见 ui_splash）。 */
 
     ui_splash();
 }
