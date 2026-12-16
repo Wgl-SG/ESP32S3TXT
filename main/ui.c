@@ -700,15 +700,14 @@ static void hdr_refresh(void)
 {
     if (s_hdr_l) lv_label_set_text(s_hdr_l, reader_name());
     if (s_hdr_r) {
-        static char last[24];
         char b[24];
         int pm = reader_permille();
         snprintf(b, sizeof(b), "%d.%d%%", pm / 10, pm % 10);
-        /* 滚动时每像素都会走到这里，文字没变就别再 set（省一次重排 + 重绘） */
-        if (strcmp(b, last) != 0) {
-            snprintf(last, sizeof(last), "%s", b);
-            lv_label_set_text(s_hdr_r, b);
-        }
+        /* 滚动时每个滚动事件都会走到这里，文字没变就别再 set（省一次重排 + 重绘）。
+         * 比较对象必须是这个 label 现在的文字：以前用一个 static last 缓存，换书 /
+         * 换字号 / 进出全屏时 label 是新建的（空字符串），只要百分比和缓存相同就被
+         * 跳过，右上角百分比一直空着，直到翻页才出现。 */
+        if (strcmp(b, lv_label_get_text(s_hdr_r)) != 0) lv_label_set_text(s_hdr_r, b);
     }
 }
 
@@ -740,6 +739,9 @@ static void cb_gesture(lv_event_t *e)
 {
     (void)e;
     lv_indev_t *in = lv_indev_get_act();
+    /* lv_indev_get_gesture_dir() 内部不判空（8.3 的 lv_indev.c 直接 indev->proc...），
+     * 事件不是由输入设备派发时 act 可能为 NULL，先挡一下，别让它直接崩 */
+    if (!in) return;
     lv_dir_t d = lv_indev_get_gesture_dir(in);
     if (d == LV_DIR_TOP) go_next();
     else if (d == LV_DIR_BOTTOM) go_prev();

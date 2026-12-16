@@ -302,10 +302,14 @@ void vault_free(uint8_t *p)
 static void wipe_do(void)
 {
     const int erase_chunks = VAULT_SIZE / 0x10000;             /* 2 MB → 32 块 */
-    const int fill_chunks  = VAULT_SIZE / 16384;               /* 2 MB → 128 块 */
 
-    uint8_t *rnd = (uint8_t *)heap_caps_malloc(16384, MALLOC_CAP_8BIT);
-    if (!rnd) rnd = (uint8_t *)malloc(16384);
+    /* 覆盖用缓冲：优先 16 KB，内部 RAM 紧张时退到 4 KB。
+     * 以前 16 KB 分不到就直接跳过随机覆盖，进度照样走到 90%，等于悄悄少擦一遍。 */
+    int  bsz = 16384;
+    uint8_t *rnd = (uint8_t *)heap_caps_malloc((size_t)bsz, MALLOC_CAP_8BIT);
+    if (!rnd) rnd = (uint8_t *)malloc((size_t)bsz);
+    if (!rnd) { bsz = 4096; rnd = (uint8_t *)malloc((size_t)bsz); }
+    const int fill_chunks = VAULT_SIZE / bsz;                  /* 16 KB → 128 块，4 KB → 512 块 */
 
     if (!s_ready) {
         if (rnd) free(rnd);
@@ -329,14 +333,14 @@ static void wipe_do(void)
     /* 2) 随机数据覆盖，16~90% */
     if (rnd) {
         for (int i = 0; i < fill_chunks; i++) {
-            crypto_random(rnd, 16384);
-            esp_err_t err = esp_partition_write(s_part, VAULT_PART_OFF + (uint32_t)i * 16384,
-                                                rnd, 16384);
+            crypto_random(rnd, (size_t)bsz);
+            esp_err_t err = esp_partition_write(s_part, VAULT_PART_OFF + (uint32_t)i * (uint32_t)bsz,
+                                                rnd, (size_t)bsz);
             if (err != ESP_OK) ESP_LOGW(TAG, "fill %d err %d", i, err);
             s_wipe_pct = 16 + (i + 1) * 74 / fill_chunks;
             vTaskDelay(1);
         }
-        memset(rnd, 0, 16384);
+        memset(rnd, 0, (size_t)bsz);
         free(rnd);
     }
 
@@ -357,6 +361,10 @@ void vault_wipe_start(void)
     if (s_wipe_pct >= 0) return;
     s_wipe_pct = 0;
     s_wipe_done = false;
+    /* 标记必须在动手之前就落盘：擦除要 15~25 秒，中途掉电/复位是最常见的中断方式。
+     * 以前只在跑到 100% 才写这个标记，等于“断电不续擦”，开机自检永远是空的；
+     * 现在改成动手前写，哪怕擦到一半复位，下次开机 resume_task 也会静默擦完。 */
+    vault_wipe_flag_set(true);
     vault_lock();
     xTaskCreate(wipe_task, "wipe", 6144, NULL, 5, NULL);
 }
