@@ -1963,7 +1963,7 @@ static void wipe_tick(lv_timer_t *t)
                     vault_wipe_start();       /* 擦除任务已退出，可以再起一次 */
                     return;                   /* 定时器留着继续刷进度 */
                 }
-                if (s_wmsg) lv_label_set_text(s_wmsg, "擦除未完成 · 请重试");
+                if (s_wmsg) lv_label_set_text(s_wmsg, "擦除未完成 · 断电重启后再试");
                 lv_timer_del(t);              /* 不重启，把失败摆在屏幕上 */
                 return;
             }

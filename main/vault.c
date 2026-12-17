@@ -34,7 +34,8 @@ static const char *TAG = "vault";
 #define V_BIND_FLAG_SLOT 0
 #define V_BIND_FP_SLOT   1
 #define V_BIND_FP_LEN    8
-#define V_ITERS_MAX      1000000u
+#define V_ITERS_MIN      1000u
+#define V_ITERS_MAX      1000000u      /* 打包器默认 600000；上限只影响解锁耗时 */
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;
@@ -231,7 +232,7 @@ bool vault_unlock(const char *pw)
     if (!s_ready || s_hdr.magic != V_MAGIC || s_hdr.count == 0) return false;
     if (s_wrong_dev) return false;                 /* 别的机器的相册：连试都不用试 */
     if (!pw || !pw[0]) return false;
-    if (s_hdr.iters < 1000 || s_hdr.iters > 2000000) return false;   /* 上限放宽到 200 万：迭代数只影响解锁耗时，打包器现在默认 600000 */
+    if (s_hdr.iters < V_ITERS_MIN || s_hdr.iters > V_ITERS_MAX) return false;
 
     crypto_pbkdf2_sha256((const uint8_t *)pw, strlen(pw),
                          s_hdr.salt, 16, s_hdr.iters, s_key, sizeof(s_key));
@@ -498,8 +499,10 @@ static void resume_task(void *arg)
     if (vault_check_wiped()) {          /* 已经干净：清标记收工 */
         vault_wipe_flag_set(false);
         wipe_attempts_set(0);
-        s_wipe_pct = -1;                /* 归位：否则 UI 会以为擦除还在跑 */
-        s_wipe_done = false;
+        vTaskDelete(NULL);
+        return;
+    }
+    if (s_wipe_busy) {                  /* 前台正在擦，后台不要插手 */
         vTaskDelete(NULL);
         return;
     }
@@ -519,9 +522,7 @@ static void resume_task(void *arg)
         vault_wipe_flag_set(false);
         wipe_attempts_set(0);
     }
-    s_wipe_busy = false;
-    s_wipe_pct = -1;                    /* 后台擦完立刻归位，前台随时可以再发起销毁 */
-    s_wipe_done = false;
+    s_wipe_busy = false;                /* 只释放 busy：pct/done 留给可能正在看进度的界面 */
     vTaskDelete(NULL);
 }
 
