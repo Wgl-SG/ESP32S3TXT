@@ -13,6 +13,8 @@
  *   0x1000 密文，每张按 4 KB 对齐
  *
  * 一张图 = 压缩后的 JPEG（fmt=1）或裸 RGB565（fmt=0），密文长度一定是 16 的整数倍。
+ * 头的 rsv[34] 用来做设备绑定：rsv[0]=1 表示绑定，rsv[1..8] 是 device_fp() 的 8 字节；
+ * 旧包这里全 0（未绑定），行为与以前完全一致。
  * 密钥 = PBKDF2-HMAC-SHA256(字母密钥, salt, iters, 64B)；前 32B 做 AES-256-CBC，
  * 后 32B 做 HMAC-SHA256，验签通过才解密。固件里没有任何密码或哈希。 */
 
@@ -21,6 +23,12 @@ void vault_init(void);
 int  vault_count(void);
 const char *vault_name(int i);
 bool vault_has_data(void);
+
+/* 设备信息页用：张数 / 迭代次数 / 是否绑定设备 / 绑定到的 8 字节指纹 */
+void vault_meta(int *count, int *iters, bool *bound, uint8_t fp[8]);
+
+/* 这份相册在头部声明绑定到了另一台设备（指纹不符）→ 不解密、不销毁 */
+bool vault_wrong_device(void);
 
 /* 校验字母密钥；成功则把派生密钥缓存在 RAM 里供本轮会话使用 */
 bool vault_unlock(const char *pw);
@@ -44,6 +52,7 @@ void vault_wipe_flag_set(bool v);
 
 /* 开机自检：区域里已经没有有效头部 → 说明擦干净了 */
 bool vault_check_wiped(void);
+bool vault_wiped_ok(void);        /* 擦除完成后复查：头部魔数是否真的没了 */
 
 /* 开机后（不显示任何页面）复查一遍：上次销毁没擦干净就静默接着擦完 */
 void vault_wipe_resume(void);

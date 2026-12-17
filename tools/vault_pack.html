@@ -83,7 +83,18 @@
   </div>
 
   <div class="card">
-    <h2>4 · 生成</h2>
+    <h2>4 · 设备绑定（可选）</h2>
+    <div class="row">
+      <div>
+        <label>设备指纹（16 位十六进制）</label>
+        <input id="fp" type="text" placeholder="留空 = 不绑定，任何机器都能开" maxlength="16" style="width:100%">
+      </div>
+    </div>
+    <div class="meta">固件里「长按密码页标题 1.2 秒」进设备信息页，把最后一行「指纹」的 16 位抄到这里，生成的 vault.bin 就只能在那台机器上解开；留空则和以前一样。</div>
+  </div>
+
+  <div class="card">
+    <h2>5 · 生成</h2>
     <button id="go" disabled>生成 vault.bin</button>
     <div class="bar"><i id="prog"></i></div>
     <div class="meta" id="status">等待中</div>
@@ -103,7 +114,7 @@
 
 <script>
 const REGION = 0x200000, HDR = 64, ENT = 72, ENT_MAX = 32, PAYLOAD = 0x1000;
-const MAGIC = 0x32544C56, VER = 2, ITERS = 15000, W = 640, H = 480, FMT_JPEG = 1;
+const MAGIC = 0x32544C56, VER = 2, ITERS = 600000, W = 640, H = 480, FMT_JPEG = 1;
 
 const $ = id => document.getElementById(id);
 const state = { files: [], busy: false };
@@ -246,8 +257,15 @@ $('go').onclick = async () => {
     }
 
     // 头部
+    const fpTxt = ($('fp') ? $('fp').value : '').trim().replace(/[^0-9a-fA-F]/g, '');
+    let rsv = new Uint8Array(34);
+    if (fpTxt) {
+      if (fpTxt.length !== 16) throw new Error('设备指纹要 16 位十六进制，现在 ' + fpTxt.length + ' 位');
+      rsv[0] = 1;
+      for (let i = 0; i < 8; i++) rsv[1 + i] = parseInt(fpTxt.substr(i * 2, 2), 16);
+    }
     const hdr = cat(le32(MAGIC), le16(VER), le16(ents.length), le32(ITERS),
-                    salt, le16(ENT_MAX), new Uint8Array(34));
+                    salt, le16(ENT_MAX), rsv);
     if (hdr.length !== HDR) throw new Error('头部长度错误 ' + hdr.length);
     region.set(hdr, 0);
 
@@ -265,7 +283,8 @@ $('go').onclick = async () => {
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
 
     $('status').innerHTML = `<span class="ok">完成：${ents.length} 张，占用 ${(used/1024).toFixed(0)} KB / 2048 KB，已开始下载 vault.bin</span>`;
-    $('info').textContent = `salt=${[...salt].map(b => b.toString(16).padStart(2,'0')).join('')}  迭代=${ITERS}  烧录偏移=0x320000`;
+    const fpShow = ($('fp') && $('fp').value.trim()) ? '  已绑定 ' + $('fp').value.trim().toUpperCase() : '  未绑定';
+  $('info').textContent = `salt=${[...salt].map(b => b.toString(16).padStart(2,'0')).join('')}  迭代=${ITERS}  烧录偏移=0x320000` + fpShow;
   } catch (err) {
     $('status').innerHTML = `<span class="err">失败：${err.message}</span>`;
     $('prog').style.width = '0';

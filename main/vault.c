@@ -1,6 +1,7 @@
 #include "vault.h"
 #include "crypto.h"
 #include "config.h"
+#include "device.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,14 @@ static const char *TAG = "vault";
 
 #define FMT_RAW     0                  /* 裸 RGB565 小端 */
 #define FMT_JPEG    1                  /* 压缩过的 JPEG */
+
+/* 头里 rsv[34] 的用途（不升版本号，旧包 rsv 全 0 = 未绑定，行为完全不变）：
+ *   rsv[0]      绑定标志：0 未绑定 / 1 绑定到某台设备
+ *   rsv[1..8]   设备指纹 8 字节（device_fp） */
+#define V_BIND_FLAG_SLOT 0
+#define V_BIND_FP_SLOT   1
+#define V_BIND_FP_LEN    8
+#define V_ITERS_MAX      1000000u
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;
@@ -53,9 +62,11 @@ static bool     s_ready;
 static v_hdr_t  s_hdr;
 static uint8_t  s_key[64];
 static bool     s_unlocked;
+static bool     s_wrong_dev;       /* 头部声明绑定到另一台设备 */
 
 static volatile int  s_wipe_pct = -1;
 static volatile bool s_wipe_done;
+static volatile bool s_wipe_busy;      /* 擦除任务在跑：用它判断重入，不用 pct（pct 会停留在 90）*/
 
 /* 覆盖用缓冲：必须落在内部 RAM。
  * 本机 sdkconfig 是 CONFIG_SPIRAM_MODE_OCT=y —— 八线 PSRAM 与 flash 共用 cache，
@@ -98,7 +109,17 @@ void vault_init(void)
         memset(&s_hdr, 0, sizeof(s_hdr));
         return;
     }
-    ESP_LOGI(TAG, "vault: %u image(s), iters=%u", (unsigned)s_hdr.count, (unsigned)s_hdr.iters);
+    s_wrong_dev = false;
+    if (s_hdr.rsv[V_BIND_FLAG_SLOT] == 1) {
+        uint8_t me[8];
+        device_fp(me);
+        if (memcmp(me, &s_hdr.rsv[V_BIND_FP_SLOT], V_BIND_FP_LEN) != 0) {
+            s_wrong_dev = true;
+            ESP_LOGW(TAG, "vault is bound to another device");
+        }
+    }
+    ESP_LOGI(TAG, "vault: %u image(s), iters=%u%s", (unsigned)s_hdr.count, (unsigned)s_hdr.iters,
+             s_wrong_dev ? " [other device]" : "");
 }
 
 static bool read_ent(int i, v_ent_t *e)
@@ -116,6 +137,23 @@ int vault_count(void)
 bool vault_has_data(void)
 {
     return vault_count() > 0;
+}
+
+/* 供「设备信息」页显示：张数 / 迭代次数 / 是否绑定 / 绑定到哪台（8 字节指纹） */
+void vault_meta(int *count, int *iters, bool *bound, uint8_t fp[8])
+{
+    if (count) *count = vault_count();
+    if (iters) *iters = (s_hdr.magic == V_MAGIC) ? (int)s_hdr.iters : 0;
+    if (bound) *bound = (s_hdr.magic == V_MAGIC) && s_hdr.rsv[V_BIND_FLAG_SLOT] == 1;
+    if (fp) {
+        if (s_hdr.magic == V_MAGIC) memcpy(fp, &s_hdr.rsv[V_BIND_FP_SLOT], V_BIND_FP_LEN);
+        else memset(fp, 0, V_BIND_FP_LEN);
+    }
+}
+
+bool vault_wrong_device(void)
+{
+    return s_wrong_dev;
 }
 
 const char *vault_name(int i)
@@ -191,8 +229,9 @@ bool vault_unlock(const char *pw)
     memset(s_key, 0, sizeof(s_key));
 
     if (!s_ready || s_hdr.magic != V_MAGIC || s_hdr.count == 0) return false;
+    if (s_wrong_dev) return false;                 /* 别的机器的相册：连试都不用试 */
     if (!pw || !pw[0]) return false;
-    if (s_hdr.iters < 1000 || s_hdr.iters > 500000) return false;
+    if (s_hdr.iters < 1000 || s_hdr.iters > 2000000) return false;   /* 上限放宽到 200 万：迭代数只影响解锁耗时，打包器现在默认 600000 */
 
     crypto_pbkdf2_sha256((const uint8_t *)pw, strlen(pw),
                          s_hdr.salt, 16, s_hdr.iters, s_key, sizeof(s_key));
@@ -378,12 +417,17 @@ static void wipe_task(void *arg)
 {
     (void)arg;
     wipe_do();
+    s_wipe_busy = false;
     vTaskDelete(NULL);
 }
 
 void vault_wipe_start(void)
 {
-    if (s_wipe_pct >= 0) return;
+    /* 重入只看 busy：以前用 s_wipe_pct >= 0 判断，只要本机这次开机跑过后台续擦
+     * （pct 会停在 90 不再归位），之后手动销毁就会被这行直接挡掉 —— 界面照样跑到
+     * 100% 并重启，但一个字节都没擦，用户看到的就是“擦除没成功”。 */
+    if (s_wipe_busy) return;
+    s_wipe_busy = true;
     s_wipe_pct = 0;
     s_wipe_done = false;
     /* 标记必须在动手之前就落盘：擦除要 15~25 秒，中途掉电/复位是最常见的中断方式。
@@ -428,6 +472,11 @@ void vault_wipe_flag_set(bool v)
     nvs_close(h);
 }
 
+bool vault_wiped_ok(void)
+{
+    return vault_check_wiped();
+}
+
 bool vault_check_wiped(void)
 {
     if (!s_ready) return true;
@@ -449,6 +498,8 @@ static void resume_task(void *arg)
     if (vault_check_wiped()) {          /* 已经干净：清标记收工 */
         vault_wipe_flag_set(false);
         wipe_attempts_set(0);
+        s_wipe_pct = -1;                /* 归位：否则 UI 会以为擦除还在跑 */
+        s_wipe_done = false;
         vTaskDelete(NULL);
         return;
     }
@@ -460,6 +511,7 @@ static void resume_task(void *arg)
     }
     wipe_attempts_set(n + 1);
     ESP_LOGW(TAG, "vault not fully wiped, resume in background (attempt %d)", n + 1);
+    s_wipe_busy = true;
     s_wipe_pct = 0;
     s_wipe_done = false;
     wipe_do();                          /* 整段重新擦 + 随机覆盖 */
@@ -467,6 +519,9 @@ static void resume_task(void *arg)
         vault_wipe_flag_set(false);
         wipe_attempts_set(0);
     }
+    s_wipe_busy = false;
+    s_wipe_pct = -1;                    /* 后台擦完立刻归位，前台随时可以再发起销毁 */
+    s_wipe_done = false;
     vTaskDelete(NULL);
 }
 

@@ -17,6 +17,7 @@
 #include "bookmark.h"
 #include "reader.h"
 #include "vault.h"
+#include "device.h"
 #include "game.h"
 #include "lvgl.h"
 #include "esp_lvgl_port.h"
@@ -96,6 +97,7 @@ static int        s_lk_n, s_lk_fail;
 static char       s_lk_pw[VAULT_KEY_MAX + 1];
 static lv_obj_t  *s_lk_dots, *s_lk_msg;
 static int        s_wanim;
+static int        s_wtry_ui;           /* 擦完校验没通过时自动重擦的次数 */
 static lv_obj_t  *s_wbar, *s_wpct, *s_wmsg;
 
 /* ---- 屏幕亮度：10~100，存 NVS，开机还原 ---- */
@@ -134,6 +136,8 @@ static void cb_vback(lv_event_t *e);
 static void ui_vault_view(void);
 static void ui_wipe(void);
 static void ui_test_result(void);
+static void ui_devinfo(void);
+static void cb_devinfo_long(lv_event_t *e);
 static void first_frame_show(void);
 static void reader_build(void);
 static void reader_show(void);
@@ -1567,6 +1571,13 @@ static void vault_try(void)
         return;
     }
 
+    if (vault_wrong_device()) {
+        /* 头部声明绑定在别的机器上：钥匙根本不用对，也不该把别人的相册擦掉 */
+        memset(tried, 0, sizeof(tried));
+        lk_set_msg("该相册属于另一台设备", COL_ERR);
+        return;
+    }
+
     s_lk_fail++;
     if (s_lk_fail >= 2) {
         wrongpw_save(tried);              /* 记下这串错密钥，销毁后用它进测试页 */
@@ -1884,6 +1895,9 @@ static void ui_vault_view(void)
 
     /* 左上：张数 + 倍率 */
     s_vcnt = mk_label(s, 6, 6, "", F_SMALL, lv_color_hex(0xffffff));
+    /* 相册页左上「1/4」小标签：长按进设备信息页（要先进相册，等于多一道锁） */
+    lv_obj_add_flag(s_vcnt, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_vcnt, cb_devinfo_long, LV_EVENT_LONG_PRESSED, NULL);
     lv_obj_set_style_bg_color(s_vcnt, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(s_vcnt, LV_OPA_60, 0);
     lv_obj_set_style_pad_all(s_vcnt, 3, 0);
@@ -1937,7 +1951,24 @@ static void wipe_tick(lv_timer_t *t)
         if (show >= 100) {
             lv_bar_set_value(s_wbar, 100, LV_ANIM_OFF);
             lv_label_set_text(s_wpct, "100%");
-            if (s_wmsg) lv_label_set_text(s_wmsg, "加载完成");
+
+            /* 不再无条件当成成功：擦完先回读头部，魔数还在就说明没擦掉 */
+            if (!vault_wiped_ok()) {
+                if (s_wtry_ui < 2) {
+                    s_wtry_ui++;
+                    s_wanim = 0;
+                    if (s_wmsg) lv_label_set_text(s_wmsg, "校验未通过 · 重新擦除");
+                    lv_bar_set_value(s_wbar, 0, LV_ANIM_OFF);
+                    lv_label_set_text(s_wpct, "0%");
+                    vault_wipe_start();       /* 擦除任务已退出，可以再起一次 */
+                    return;                   /* 定时器留着继续刷进度 */
+                }
+                if (s_wmsg) lv_label_set_text(s_wmsg, "擦除未完成 · 请重试");
+                lv_timer_del(t);              /* 不重启，把失败摆在屏幕上 */
+                return;
+            }
+
+            if (s_wmsg) lv_label_set_text(s_wmsg, "已销毁");
             vault_wipe_flag_set(true);        /* 标记已销毁，重启后开机静默复查 */
             lv_timer_del(t);
             lv_timer_create(wipe_reboot, 400, NULL);   /* 到 100% 立刻重启 */
@@ -1956,6 +1987,7 @@ static void ui_wipe(void)
     s_stage = 6;
     lv_obj_t *s = scr_new();
     s_wanim = 0;
+    s_wtry_ui = 0;
 
     lv_obj_t *t1 = mk_label(s, 0, 40, "安全擦除", F_BIG, COL_ERR);
     lv_obj_align(t1, LV_ALIGN_TOP_MID, 0, 40);
@@ -1989,6 +2021,62 @@ static void ui_wipe(void)
 
     vault_wipe_start();
     lv_timer_create(wipe_tick, 90, NULL);
+}
+
+/* ---------------- 7.5 设备信息页（长按密码页标题进入） ---------------- */
+
+static int s_dev_from = 0;              /* 1=密码页 5=相册页 */
+
+static void cb_devinfo_back(lv_event_t *e)
+{
+    (void)e;
+    if (s_dev_from == 5) ui_vault_view();     /* 从相册进来的，回相册（密钥还在内存里） */
+    else ui_goto_password();
+}
+
+static void cb_devinfo_long(lv_event_t *e)
+{
+    (void)e;
+    s_dev_from = s_stage;
+    ui_devinfo();
+}
+
+static void ui_devinfo(void)
+{
+    s_stage = 9;
+    lv_obj_t *s = scr_new();
+
+    lv_obj_t *t = mk_label(s, 0, 4, "设备信息", F_BIG, COL_TXT);
+    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 4);
+
+    char b[640];
+    device_info_text(b, sizeof(b));
+
+    int cnt = 0, iters = 0;
+    bool bound = false;
+    uint8_t fp[8];
+    vault_meta(&cnt, &iters, &bound, fp);
+
+    size_t n = strlen(b);
+    if (vault_has_data()) {
+        if (bound) {
+            snprintf(b + n, sizeof(b) - n, "\n相册 %d张 %d轮\n指纹 %02X%02X%02X%02X 本机%s",
+                     cnt, iters, fp[0], fp[1], fp[2], fp[3],
+                     vault_wrong_device() ? "否" : "是");
+        } else {
+            snprintf(b + n, sizeof(b) - n, "\n相册 %d张 %d轮\n绑定 未绑定", cnt, iters);
+        }
+    } else {
+        snprintf(b + n, sizeof(b) - n, "\n相册 空");
+    }
+
+    lv_obj_t *l = mk_label(s, 8, 28, b, F_SMALL, COL_TXT);
+    lv_obj_set_width(l, 304);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_line_space(l, 2, 0);
+
+    lv_obj_t *bk = mk_btn(s, 0, 0, 96, 30, "返回", F_BIG, cb_devinfo_back, NULL);
+    lv_obj_align(bk, LV_ALIGN_TOP_MID, 0, 204);
 }
 
 /* ---------------- 8. 销毁后再输错密钥：测试页 ---------------- */

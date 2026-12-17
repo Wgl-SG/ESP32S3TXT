@@ -10,6 +10,7 @@ idf_component_register(
         "ui.c"
         "vault.c"
         "crypto.c"
+        "device.c"
         "game.c"
         "gomoku.c"
         "plane.c"
@@ -29,4 +30,5 @@ idf_component_register(
         mbedtls
         esp_jpeg
         esp_partition
+        spi_flash
 )

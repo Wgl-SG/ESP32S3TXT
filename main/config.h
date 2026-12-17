@@ -22,7 +22,7 @@
  * 擦除只擦这 2 MB，「浪费设备」不存在，书库和 NVS 一点都不动。 */
 #define VAULT_PART_OFF 0x300000     /* factory 内偏移 → 绝对地址 0x320000 */
 /* 1 = 带加密相册（副分支）；0 = 只有阅读 + 游戏（main 分支） */
-#define FEATURE_VAULT  0
+#define FEATURE_VAULT  1
 
 #define VAULT_SIZE     0x200000     /* 2 MB，压缩后够放 20 张以上 */
 #define VAULT_MAX_IMG  32           /* 条目表上限 */

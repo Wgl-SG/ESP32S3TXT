@@ -34,7 +34,7 @@ HDR_SZ = 64
 ENT_SZ = 72
 ENT_MAX = 32
 PAYLOAD_OFF = 0x1000
-ITERS = 15000
+ITERS = 600000          # 默认 60 万轮（设备解锁约 0.25 s，爆破成本 ×40）
 W, H = 640, 480             # 存 640×480，设备上 1× 看时 2×2 盒式平均降到 320×240
 FMT_JPEG = 1
 
@@ -62,6 +62,8 @@ def main():
     ap.add_argument("-i", "--iters", type=int, default=ITERS)
     ap.add_argument("-q", "--quality", type=int, default=82, help="JPEG 质量，默认 82")
     ap.add_argument("--dump-plain", help="把加密前的 JPEG 原文 dump 到该目录，供主机自测比对")
+    ap.add_argument("--fp", default="", help="绑定到某台设备：填固件「设备信息」页上的 16 位十六进制指纹")
+    ap.add_argument("--unbind", action="store_true", help="强制不绑定（--fp 的相反操作，默认就是不绑定）")
     ap.add_argument("images", nargs="+")
     a = ap.parse_args()
 
@@ -99,8 +101,14 @@ def main():
         print("  %-28s jpg=%6d ct=%6d off=0x%06X" % (os.path.basename(path), len(plain), len(ct), off))
         off += (len(ct) + 0xFFF) & ~0xFFF
 
+    # rsv[0]=绑定标志，rsv[1..8]=设备指纹；全 0 表示未绑定，任何机器都能开
+    fp = bytes.fromhex(a.fp.strip()) if a.fp.strip() else b""
+    if fp and len(fp) != 8:
+        raise SystemExit("--fp 必须是 16 位十六进制（8 字节）")
+    rsv = (b"\x01" + fp + b"\x00" * (8 - len(fp))) if fp else b"\x00" * 34
+    rsv = rsv + b"\x00" * (34 - len(rsv))
     hdr = (struct.pack("<IHHI", MAGIC, VER, len(ents), a.iters) + salt
-           + struct.pack("<H", ENT_MAX) + b"\x00" * 34)
+           + struct.pack("<H", ENT_MAX) + rsv)
     assert len(hdr) == HDR_SZ, len(hdr)
     region[0:HDR_SZ] = hdr
     for i, e in enumerate(ents):
@@ -111,7 +119,8 @@ def main():
         f.write(region)
     used = off
     print(f"\n{len(ents)} 张，占 {used} B / {REGION} B（{used * 100 // REGION}%），文件 {os.path.getsize(a.out)} B -> {a.out}")
-    print(f"salt={salt.hex()}  iters={a.iters}  密钥={a.key}")
+    print(f"salt={salt.hex()}  iters={a.iters}  密钥={a.key}"
+          + (f"  已绑定 {fp.hex().upper()}" if fp else "  未绑定"))
     print("烧录偏移：0x320000")
 
 
